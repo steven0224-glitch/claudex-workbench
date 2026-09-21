@@ -64,3 +64,11 @@ Extension requests are queued first. The existing run-time baseline check execut
 ## Evidence preflight and recovery follow-up
 
 Offline suite: 53 checks passed. Added regressions cover clearing a queued extension on repeated findings, invalidating and restoring deleted/non-UTF-8 reports without resetting counters, excluding invalidated verdicts from repeat detection, required-path validation, and blocking inaccessible files before model invocation or review-count consumption. JavaScript syntax and diff checks passed. Installed Codex 0.155.0 runtime checks accepted `codex -p claudex-review sandbox` without a platform subcommand: supplied files were readable, and a deliberately absent synthetic file blocked review before the model runner started. The preflight now reads only the first 4 KiB per file; full content integrity is outside this gate. Claude preflight establishes OS readability only. Original research results and raw runtime records are not part of this repository.
+
+## Plan retry and diagnostic limits
+
+The final 60-test offline suite passed. New synthetic checks cover persisted-plan reuse, regeneration after project/reference changes or REVISE, bounded error text with a complete downloadable receipt, and the empty CODEX_HOME / timeout cleanup path. Existing tests were unchanged. External reference reuse checks use size/mtime/error state, not content hashes; tests do not establish live-model reasoning quality.
+
+The optional downloadable receipt is excluded from review deliverables and evidence inputs. Synthetic file-lock checks confirm that failure to write this optional copy preserves the primary receipt and the original gate outcome.
+
+Two Claude inspections returned APPROVED with low findings. The final small correction uses unique host-reserved receipt names, exclusive creation and per-run source pointers; new regression coverage verifies preservation of user preflight.json and historical receipts. That last correction was tested locally but not sent through a third model inspection because the inspection cap was two.

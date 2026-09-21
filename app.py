@@ -155,6 +155,18 @@ def record_findings(job, verdict):
     job['last_findings'] = signature if verdict['verdict'] == 'REVISE' else None
 
 
+def pending_plan_key(job, source):
+    required = {}
+    for name in job.get('required_files', []):
+        try:
+            info = Path(name).stat()
+            required[name] = [info.st_size, info.st_mtime_ns]
+        except OSError as exc:
+            required[name] = {'error': exc.errno}
+    # External references use metadata; snapshot-covered files use content hashes.
+    return {'fingerprint': review_fingerprint(source, job['plan']), 'required': required}
+
+
 def excerpt(text, max_bytes):
     encoded = text.encode('utf-8')
     if len(encoded) <= max_bytes:
@@ -516,6 +528,7 @@ class Manager:
         full_manifest.write_text(json.dumps(manifest, ensure_ascii=False), encoding='utf-8')
         full_proof.write_text(json.dumps(proof_events, ensure_ascii=False), encoding='utf-8')
         full_plan.write_text(plan, encoding='utf-8')
+        outputs = [p for p in artifact_dir.iterdir() if p.is_file() and not p.name.startswith('_claudex-preflight-')]
         brief = {'changed_count': len(changed), 'baseline_files': len(before['files']), 'current_files': len(after['files']),
             'changed_files_first_50': {path: {'before': before['files'].get(path), 'after': after['files'].get(path)} for path in changed[:50]},
             'limitation_count': len(before['limitations']) + len(after['limitations'])}
@@ -526,12 +539,12 @@ class Manager:
             + 'Do not run tests, edit, or delegate. Check actual artifacts and source files, not implementer self-assessment. ' \
             + 'Report unsupported claims. Approval means no material issue found in the stated coverage.\n\n' \
             + '## Work order excerpt\n' + excerpt(plan, 48000) + '\n\n## Actual artifact paths\n' \
-            + '\n'.join(str(p) for p in artifact_dir.iterdir() if p.is_file()) \
+            + '\n'.join(str(p) for p in outputs) \
             + '\n\n## Interval manifest excerpt\n' + excerpt(json.dumps(brief, ensure_ascii=False), 28000) \
             + '\n\n## Latest observed output excerpt\n' + excerpt(json.dumps(proof_events[-10:], ensure_ascii=False), 28000)
         packet.write_text(excerpt(body, 180000), encoding='utf-8')
         required = [str(p) for p in (packet, full_manifest, full_proof, full_plan)]
-        required += [str(p) for p in artifact_dir.iterdir() if p.is_file()]
+        required += [str(p) for p in outputs]
         required += [str(Path(job['domain']) / p) for p in after['files']]
         required += job.get('required_files', [])
         reviewer = 'claude' if job['lead'] == 'codex' else 'codex'
@@ -625,15 +638,22 @@ class Manager:
                 job['base'] = head.decode().strip() if head else None
             if job['review'] == 'full' and not job['plan_approved']:
                 while job.get('plan_review_count', 0) < 5:
-                    prompt = '계획만 작성하세요. 원본을 수정하거나 테스트를 실행하지 마세요. 요구사항, 실패 조건, 확인할 파일, 검증 명령을 포함하세요.\n\n' + job['request']
-                    if job.get('remediation_required'):
-                        prompt += '\n사전 승인 없는 변경을 이미 발견했습니다. 현재 상태와 관찰된 변경에 대한 시정 계획을 작성하세요. 사전 승인이 있었다고 말하지 마세요.\n' + json.dumps(delta(before, current), ensure_ascii=False)
-                    if job.get('plan_feedback'):
-                        prompt += '\n\n각 검토 지적에 수용/기각과 근거를 기록하고 계획에 반영하세요:\n' + job['plan_feedback']
-                    job['plan'] = self.stage(job, 'plan', prompt)
+                    if job.get('pending_plan_review') != pending_plan_key(job, current):
+                        prompt = '계획만 작성하세요. 원본을 수정하거나 테스트를 실행하지 마세요. 요구사항, 실패 조건, 확인할 파일, 검증 명령을 포함하세요.\n\n' + job['request']
+                        if job.get('remediation_required'):
+                            prompt += '\n사전 승인 없는 변경을 이미 발견했습니다. 현재 상태와 관찰된 변경에 대한 시정 계획을 작성하세요. 사전 승인이 있었다고 말하지 마세요.\n' + json.dumps(delta(before, current), ensure_ascii=False)
+                        if job.get('plan_feedback'):
+                            prompt += '\n\n각 검토 지적에 수용/기각과 근거를 기록하고 계획에 반영하세요:\n' + job['plan_feedback']
+                        required_before = pending_plan_key(job, current)['required']
+                        job['plan'] = self.stage(job, 'plan', prompt)
+                        job['pending_plan_review'] = {**pending_plan_key(job, current), 'required': required_before}
+                        self.store.save(job)
+                    else:
+                        self.store.event(jid, {'kind': 'message', 'actor': 'host', 'text': '자료 상태가 같은 미검토 계획을 재사용합니다. 계획 작성 모델을 다시 호출하지 않습니다.'})
                     (artifacts / 'plan.md').write_text(job['plan'], encoding='utf-8')
                     verdict = self.inspect(job, job['plan'], before, current, 'plan')
                     job['plan_review_count'] = job.get('plan_review_count', 0) + 1
+                    job['pending_plan_review'] = None
                     self.store.save(job)
                     if verdict['verdict'] == 'APPROVED':
                         job['plan_approved'] = True

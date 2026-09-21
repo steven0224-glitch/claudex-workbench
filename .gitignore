@@ -22,6 +22,7 @@
 !/tests/test_regressions.py
 !/tests/test_process_failures.py
 !/tests/test_preflight_recovery.py
+!/tests/test_plan_resume.py
 !/docs/
 /docs/*
 !/docs/transport-notes.md
