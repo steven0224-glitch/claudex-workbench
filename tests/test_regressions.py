@@ -22,6 +22,15 @@ class RegressionTests(unittest.TestCase):
     tearDown = test_app.WorkbenchTests.tearDown
     create = test_app.WorkbenchTests.create
 
+    def test_publication_allows_only_named_app_files(self):
+        private = ['.local/runs/job/artifacts/result.md', 'private-material/paper.pdf',
+            'request.md', 'docs/private-session.md', 'docs/independent-reviews.json',
+            'static/export.json', 'tests/local-result.txt', '.env']
+        public = ['app.py', 'static/app.js', 'tests/test_regressions.py', 'AGENTS.md']
+        result = subprocess.run(['git', '-C', str(ROOT), 'check-ignore', '--no-index', '--stdin', '-z'],
+            input=('\0'.join(private + public) + '\0').encode(), capture_output=True, check=True)
+        self.assertEqual(set(result.stdout.decode().split('\0')[:-1]), set(private))
+
     def test_explicit_form_options_exist(self):
         class Options(HTMLParser):
             def __init__(self):

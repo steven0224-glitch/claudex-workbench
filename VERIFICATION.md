@@ -1,5 +1,9 @@
 # Verification record — 2026-09-21
 
+## Publication boundary
+
+The repository uses an explicit application-file allowlist; runtime data, source materials, real requests/results, local paths and raw review logs stay local. UI examples are generic. The dedicated offline publication test passed (1 test, 0.180 seconds), checking that app files remain eligible while runtime artifacts, arbitrary documents, settings and raw review records are ignored. `node --check static/app.js` passed after the example-button rename. These are publication and syntax checks, not a new live-provider run.
+
 ## Pre-use corrections while Claude is unavailable
 
 The host now blocks read-only research delivery when covered source files change, including a pre-provider check on resume. The interval manifest remains available; no source rollback is performed and outside edits are not attributed to the app. Explicitly permitted research edits still proceed to review. Claude SDK error results now retain `errors` and HTTP status, with recovery guidance for HTTP 429 instead of the misleading `success` subtype alone.
