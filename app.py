@@ -201,7 +201,7 @@ class Store:
                 rows = list(self.db.execute('SELECT id,job,at,data FROM events WHERE job=? AND id>?' + kind_sql + ' ORDER BY id DESC LIMIT ?', (job, after, *(kinds or ()), limit)))[::-1]
             else:
                 rows = self.db.execute('SELECT id,job,at,data FROM events WHERE id>? ORDER BY id LIMIT ?', (after, limit))
-            return [{'id': r[0], 'job': r[1], 'at': r[2], **json.loads(r[3])} for r in rows]
+            return [{**json.loads(r[3]), 'id': r[0], 'job': r[1], 'at': r[2]} for r in rows]
 
     def question(self, job, value):
         with self.lock:

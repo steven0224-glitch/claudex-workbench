@@ -49,6 +49,17 @@ class RegressionTests(unittest.TestCase):
         self.assertEqual([e['text'] for e in self.manager.store.events(job=j['id'],limit=2)], ['10','11'])
         self.assertEqual([e['text'] for e in self.manager.store.events(job=j['id'],limit=2,kinds=('tool_result',))], ['8','10'])
 
+    def test_question_id_does_not_replace_stream_cursor(self):
+        j = self.create()
+        question = {'kind':'question','id':'synthetic-question','question_type':'input','message':'Choose a fixture'}
+        self.manager.store.question(j['id'], question)
+        self.manager.store.event(j['id'], question)
+        event = self.manager.store.events(job=j['id'])[-1]
+        self.assertIsInstance(event['id'], int)
+        self.manager.store.event(j['id'], {'kind':'message','text':'after question'})
+        self.assertEqual([e['text'] for e in self.manager.store.events(after=event['id'])], ['after question'])
+        self.assertEqual(self.manager.store.questions(j['id'])[0]['id'], 'synthetic-question')
+
     def test_mixed_domain_lock(self):
         nested=self.project/'child'; nested.mkdir()
         subprocess.run(['git','init',str(nested)],check=True,capture_output=True)
