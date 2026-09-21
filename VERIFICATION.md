@@ -72,3 +72,11 @@ The final 60-test offline suite passed. New synthetic checks cover persisted-pla
 The optional downloadable receipt is excluded from review deliverables and evidence inputs. Synthetic file-lock checks confirm that failure to write this optional copy preserves the primary receipt and the original gate outcome.
 
 Two Claude inspections returned APPROVED with low findings. The final small correction uses unique host-reserved receipt names, exclusive creation and per-run source pointers; new regression coverage verifies preservation of user preflight.json and historical receipts. That last correction was tested locally but not sent through a third model inspection because the inspection cap was two.
+
+## Per-job model controls and bounded delegation
+
+The full offline suite passed 67 tests in 31.789 seconds. After adding a timeout regression, the focused execution suite passed 8 tests in 1.739 seconds. The final focused run also checks MCP approval prompting for read-only code helpers. Coverage includes persisted validation, provider-specific settings for work/review, start/resume/turn protocol arguments, child session isolation, the two-call cap, recursion/off gates, cancellation and timeout cleanup. Synthetic Codex config responses also cover null apps and tool maps. JavaScript syntax and diff whitespace checks passed.
+
+Disposable live probes exercised Codex-to-Claude file reading and result return, and Claude-to-Codex tool-free result return. Both returned the expected synthetic marker and retained the parent session ID. A separate reverse file-read probe reached the child's MCP approval request and stopped without answering it. Codex reported the requested model and low effort; Claude reported the requested model but no effective-effort field. These probes do not certify every model/effort combination, every MCP integration, or OS-level isolation for Claude.
+
+The workbench settings form was inspected in Chrome. An invalid model ID submitted through the form was rejected before job creation. Model suggestions are editable examples, not an account availability catalogue. Runtime requests, paths and raw probe records are excluded from publication.

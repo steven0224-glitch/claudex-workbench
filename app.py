@@ -21,7 +21,7 @@ import uuid
 import webbrowser
 
 from processes import Job
-from providers import cli_path, installed_runner, redact
+from providers import cli_path, installed_runner, redact, execution_settings
 
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / '.local'
@@ -331,12 +331,14 @@ class Manager:
                 any(not isinstance(p, str) or not p or len(p) > 4096 or '\x00' in p or not Path(p).is_absolute() for p in required)):
             raise ValueError('검토 필수 파일은 절대 경로로 최대 100개까지 입력하세요.')
         kind, lead, review = route(kind, request, lead, review)
+        execution = execution_settings(values.get('execution'))
         now = time.time()
         job = {'id': uuid.uuid4().hex, 'request': request.strip(), 'title': request.strip().splitlines()[0][:70],
             'project': project, 'domain': domain, 'kind': kind, 'lead': lead, 'review': review, 'required_files': list(dict.fromkeys(required)),
             'allow_edit': kind == 'code' or values.get('allow_edit', False), 'status': 'queued', 'phase': 'queued',
             'created': now, 'updated': now, 'session_id': None, 'plan': '', 'result': '', 'error': None,
             'plan_approved': False, 'work_done': False, 'resuming': False}
+        job['execution'] = execution
         with self.cv:
             self.jobs[job['id']] = job
             self.store.save(job)
@@ -439,9 +441,14 @@ class Manager:
         artifacts.mkdir(parents=True, exist_ok=True)
         cfg = {'provider': actor, 'project': job['project'], 'kind': job['kind'],
             'mode': 'review' if phase.endswith('review') else 'work', 'prompt': prompt,
+            'user_request': job['request'],
             'readonly': phase == 'plan' or (job['kind'] != 'code' and not job['allow_edit']),
             'session_id': job.get('session_id'), 'artifact_dir': str(artifacts), 'port': self.port,
             'runner': os.environ.get('CLAUDEX_RUNNER'), **extra}
+        execution = execution_settings(job.get('execution'))
+        cfg.update(execution=execution, **execution[actor], subagents=execution['subagents'] and phase == 'work')
+        self.store.event(jid, {'kind': 'execution', 'actor': actor, 'phase': phase,
+            'model': cfg['model'], 'effort': cfg['effort'], 'subagents': cfg['subagents']})
         env = os.environ.copy()
         for key in ('ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'CLAUDECODE'):
             env.pop(key, None)
@@ -475,11 +482,11 @@ class Manager:
                     self.store.event(jid, {'kind': 'diagnostic', 'actor': actor, 'text': '비정형 작업자 출력은 진단 로그에 남겼습니다.'})
                     stderr.write(line)
                     continue
-                event['actor'] = actor
+                event['actor'] = event.get('provider', actor) if event.get('subagent_id') else actor
                 self.store.event(jid, event)
                 if event['kind'] == 'question':
                     self.human(job, event, proc)
-                elif event['kind'] == 'session' and event.get('session_id') and cfg['mode'] != 'review':
+                elif event['kind'] == 'session' and event.get('session_id') and cfg['mode'] != 'review' and not event.get('subagent_id'):
                     job['session_id'] = event['session_id']
                     self.store.save(job)
                 elif event['kind'] == 'result':

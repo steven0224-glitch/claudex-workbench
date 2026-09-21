@@ -1,5 +1,6 @@
 """Startup-gated provider worker. The parent supplies config only after containment."""
 import asyncio
+from contextvars import ContextVar
 import dataclasses
 import importlib.util
 import json
@@ -11,6 +12,67 @@ import sys
 import uuid
 
 SENSITIVE = {'authorization', 'api_key', 'access_token', 'refresh_token', 'password', 'secret', 'client_secret', 'bearer_token'}
+EVENT_CONTEXT = ContextVar('event_context', default={})
+EFFORTS = ('low', 'medium', 'high', 'xhigh', 'max')
+DELEGATE_SCHEMA = {'type': 'object', 'properties': {
+    'provider': {'type': 'string', 'enum': ['claude', 'codex']},
+    'task': {'type': 'string', 'minLength': 1, 'maxLength': 8000}},
+    'required': ['provider', 'task'], 'additionalProperties': False}
+
+
+def execution_settings(value=None):
+    """Only explicit, job-local overrides; never mutate CLI configuration."""
+    if value is None:
+        value = {}
+    if not isinstance(value, dict) or set(value) - {'claude', 'codex', 'subagents'}:
+        raise ValueError('잘못된 모델 실행 설정입니다.')
+    if type(value.get('subagents', False)) is not bool:
+        raise ValueError('서브에이전트 설정은 켜기 또는 끄기여야 합니다.')
+    result = {'subagents': value.get('subagents', False)}
+    for provider in ('claude', 'codex'):
+        selected = value.get(provider, {})
+        if not isinstance(selected, dict) or set(selected) - {'model', 'effort'}:
+            raise ValueError('모델과 노력 수준만 지정할 수 있습니다.')
+        model, effort = selected.get('model', ''), selected.get('effort', '')
+        if not isinstance(model, str) or (model and not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:/\[\]-]{0,127}', model)):
+            raise ValueError('모델 ID는 공백 없이 최대 128자로 입력하세요.')
+        if not isinstance(effort, str) or effort not in ('', *EFFORTS):
+            raise ValueError('지원하지 않는 노력 수준입니다.')
+        result[provider] = {'model': model, 'effort': effort}
+    return result
+
+
+class Delegator:
+    """Two fresh, read-only helper sessions per stage; no recursive delegation."""
+    def __init__(self, cfg, bridge):
+        self.cfg, self.bridge, self.calls = cfg, bridge, 0
+
+    async def run(self, args):
+        if not self.cfg.get('subagents') or self.cfg.get('subagent_id') or self.calls >= 2:
+            raise ValueError('서브에이전트가 꺼져 있거나 단계당 2회 한도에 도달했습니다.')
+        if (not isinstance(args, dict) or set(args) != {'provider', 'task'} or
+                args['provider'] not in ('claude', 'codex') or not isinstance(args['task'], str) or
+                not 1 <= len(args['task'].strip()) <= 8000):
+            raise ValueError('서브에이전트 담당자와 1~8,000자의 작업을 지정하세요.')
+        self.calls += 1
+        provider, sid = args['provider'], uuid.uuid4().hex[:8]
+        child = {**self.cfg, **self.cfg.get('execution', {}).get(provider, {}),
+            'provider': provider, 'session_id': None, 'subagents': False, 'subagent_id': sid,
+            'readonly': True, 'prompt': 'Original user request (scope and constraints only; do not execute the full task):\n'
+                + self.cfg.get('user_request', self.cfg['prompt']) + '\n\nYour read-only subtask:\n' + args['task'], 'max_turns': 20}
+        token = EVENT_CONTEXT.set({'subagent_id': sid, 'provider': provider})
+        try:
+            emit('subagent', state='started', text=args['task'])
+            emit('execution', model=child.get('model', ''), effort=child.get('effort', ''), subagents=False)
+            work = claude if provider == 'claude' else codex
+            result = await asyncio.wait_for(work(child, self.bridge), 600)
+            emit('subagent', state='completed', text=result)
+            return result
+        except BaseException as exc:
+            emit('subagent', state='failed', text=str(exc) or type(exc).__name__)
+            raise
+        finally:
+            EVENT_CONTEXT.reset(token)
 
 
 def redact(value):
@@ -24,6 +86,7 @@ def redact(value):
 
 
 def emit(kind, **data):
+    data = {**EVENT_CONTEXT.get(), **data}
     if kind in ('tool', 'tool_result', 'diagnostic', 'hook', 'environment'):
         data = bounded(data)
     print(json.dumps(redact({'kind': kind, **data}), ensure_ascii=False, default=str), flush=True)
@@ -105,6 +168,10 @@ def rules(cfg):
         'Do not commit, push, publish, deploy, buy, or message anyone unless the original task explicitly authorizes that specific action. '
         'Preserve existing user edits. Do not reset, clean or stash. Never claim checks passed without observed command output. '
         'Artifact names beginning with _claudex- are reserved for the host; do not write them. '
+        + ('You may use the workbench delegate tool for independent read-only subtasks with Claude or Codex. '
+           'At most two calls per stage, ten minutes each. Provide the complete bounded task and necessary file paths; '
+           'helpers do not inherit conversation history. They are helpers, not the independent final reviewer. '
+           if cfg.get('subagents') else 'Do not delegate or launch other agent/model processes. ')
         + ('Use supplied local material only. Do not search for new literature or silently fetch external sources. '
            'If material is missing, ask which claim needs evidence, why current material is insufficient, and what source is required. '
            'Distinguish source facts, inferences and unvalidated hypotheses. Cite inspected file paths and pages; disclose extraction gaps. '
@@ -125,6 +192,15 @@ async def claude(cfg, bridge):
         raise RuntimeError('A native Claude CLI is required. Set CLAUDEX_CLAUDE_CLI to claude.exe.')
     research = cfg['kind'] != 'code'
     readonly = cfg.get('readonly', False)
+    delegator = Delegator(cfg, bridge)
+
+    @tool('delegate', 'Delegate a read-only analysis to a fresh Claude or Codex session; at most two per stage.', DELEGATE_SCHEMA)
+    async def delegate(args):
+        try:
+            text = await delegator.run(args)
+            return {'content': [{'type': 'text', 'text': text}]}
+        except Exception as exc:
+            return {'content': [{'type': 'text', 'text': str(exc) or type(exc).__name__}], 'is_error': True}
 
     @tool('ask_user', 'Ask the workbench user for a decision or missing material. Only block when necessary.',
           {'type': 'object', 'properties': {'question': {'type': 'string'}, 'options': {'type': 'array', 'items': {'type': 'string'}}}, 'required': ['question']})
@@ -144,7 +220,9 @@ async def claude(cfg, bridge):
             return deny('Supplied-material policy. Ask the user for the missing literature instead.')
         if readonly and name in ('Write', 'Edit', 'MultiEdit', 'NotebookEdit'):
             return deny('This phase is read-only. Return the report for the host to save.')
-        if name == 'mcp__workbench__ask_user':
+        if name in ('Agent', 'Task', 'Workflow'):
+            return deny('Use the bounded workbench delegate tool when enabled.')
+        if name == 'mcp__workbench__ask_user' or (name == 'mcp__workbench__delegate' and cfg.get('subagents')):
             return {}
         if (readonly or research) and (name in ('Bash', 'PowerShell', 'Agent', 'Task') or name.startswith('mcp__')):
             answer = await bridge.ask('approval', f'{name} 실행 허용', details=inputs,
@@ -166,13 +244,15 @@ async def claude(cfg, bridge):
         return PermissionResultAllow(updated_input=inputs) if answer.get('approved') is True else PermissionResultDeny(message='User declined.')
 
     options = ClaudeAgentOptions(
+        model=cfg.get('model') or None, effort=cfg.get('effort') or None,
         cli_path=executable, cwd=cfg['project'], setting_sources=['user', 'project', 'local'],
         system_prompt={'type': 'preset', 'preset': 'claude_code', 'append': rules(cfg)},
         permission_mode='default', resume=cfg.get('session_id'),
-        mcp_servers={'workbench': create_sdk_mcp_server('workbench', tools=[ask_user])},
-        allowed_tools=['mcp__workbench__ask_user'], can_use_tool=permission,
+        mcp_servers={'workbench': create_sdk_mcp_server('workbench', tools=[ask_user, delegate] if cfg.get('subagents') else [ask_user])},
+        allowed_tools=['mcp__workbench__ask_user'] + (['mcp__workbench__delegate'] if cfg.get('subagents') else []), can_use_tool=permission,
+        disallowed_tools=['Agent', 'Task', 'Workflow'],
         hooks={'PreToolUse': [HookMatcher(hooks=[gate], timeout=86400)]},
-        include_hook_events=True, max_turns=80,
+        include_hook_events=True, max_turns=cfg.get('max_turns', 80),
         stderr=lambda text: emit('diagnostic', text=text),
     )
     final = None
@@ -210,10 +290,12 @@ async def claude(cfg, bridge):
 
 
 async def codex(cfg, bridge):
+    delegator = Delegator(cfg, bridge)
     runner, _ = installed_runner(cfg.get('runner'))
     argv = runner.cli_prefix('codex', cli_path('codex')) + ['app-server', '--stdio']
     proc = await asyncio.create_subprocess_exec(*argv, cwd=cfg['project'], stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, creationflags=0x08000000)
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, creationflags=0x08000000,
+        limit=8 * 1024 * 1024)  # Full config responses can exceed asyncio's default 64 KiB line limit.
     pending, serial = {}, 0
     completed = asyncio.get_running_loop().create_future()
     finals = []
@@ -246,7 +328,13 @@ async def codex(cfg, bridge):
     async def respond(msg):
         method, p = msg['method'], msg.get('params', {})
         result = None
-        if method == 'item/tool/call' and p.get('tool') == 'workbench_ask_user':
+        if method == 'item/tool/call' and p.get('tool') == 'workbench_delegate':
+            try:
+                answer = await delegator.run(p.get('arguments', {}))
+                result = {'success': True, 'contentItems': [{'type': 'inputText', 'text': answer}]}
+            except Exception as exc:
+                result = {'success': False, 'contentItems': [{'type': 'inputText', 'text': str(exc) or type(exc).__name__}]}
+        elif method == 'item/tool/call' and p.get('tool') == 'workbench_ask_user':
             args = p.get('arguments', {})
             answer = await bridge.ask('input', args.get('question', '추가 정보가 필요합니다.'), options=args.get('options', []))
             result = {'success': True, 'contentItems': [{'type': 'inputText', 'text': answer.get('text', '')}]}
@@ -335,19 +423,24 @@ async def codex(cfg, bridge):
     try:
         await call('initialize', {'clientInfo': {'name': 'claudex_workbench', 'version': '0.1.0'}, 'capabilities': {'experimentalApi': True}})
         await send({'method': 'initialized', 'params': {}})
-        overrides = {}
-        if cfg['kind'] != 'code':
+        overrides = {'features.multi_agent': False, 'features.multi_agent_v2': False}
+        if cfg.get('effort'):
+            overrides['model_reasoning_effort'] = cfg['effort']
+        if cfg['kind'] != 'code' or cfg.get('readonly'):
             effective = (await call('config/read', {'includeLayers': False, 'cwd': cfg['project']})).get('config', {})
             overrides['web_search'] = 'disabled'
             for group in ('mcp_servers', 'apps'):
-                for name, settings in effective.get(group, {}).items():
+                for name, settings in (effective.get(group) or {}).items():
                     if isinstance(settings, dict):
                         overrides[f'{group}.{name}.default_tools_approval_mode'] = 'prompt'
-                        for tool_name in settings.get('tools', {}):
+                        for tool_name in (settings.get('tools') or {}):
                             overrides[f'{group}.{name}.tools.{tool_name}.approval_mode'] = 'prompt'
             overrides['apps._default.default_tools_approval_mode'] = 'prompt'
         params = {'cwd': cfg['project'], 'sandbox': 'read-only' if cfg.get('readonly') else 'workspace-write',
-            'approvalPolicy': 'on-request', 'approvalsReviewer': 'user', 'config': overrides}
+            'approvalPolicy': 'on-request', 'approvalsReviewer': 'user', 'config': overrides,
+            'developerInstructions': rules(cfg)}
+        if cfg.get('model'):
+            params['model'] = cfg['model']
         if cfg.get('session_id'):
             params['threadId'] = cfg['session_id']
             started = await call('thread/resume', params)
@@ -355,10 +448,18 @@ async def codex(cfg, bridge):
             params['developerInstructions'] = rules(cfg)
             params['dynamicTools'] = [{'type': 'function', 'name': 'workbench_ask_user', 'description': 'Ask the application user for a consequential decision or missing material.',
                 'inputSchema': {'type': 'object', 'properties': {'question': {'type': 'string'}, 'options': {'type': 'array', 'items': {'type': 'string'}}}, 'required': ['question'], 'additionalProperties': False}}]
+            # Register at thread creation, including planning; the host gates calls per phase.
+            if cfg.get('execution', {}).get('subagents') and not cfg.get('subagent_id'):
+                params['dynamicTools'].append({'type': 'function', 'name': 'workbench_delegate',
+                    'description': 'Delegate a read-only subtask to Claude or Codex, at most two per stage.', 'inputSchema': DELEGATE_SCHEMA})
             started = await call('thread/start', params)
         thread_id = started['thread']['id']
-        emit('session', session_id=thread_id, model=started.get('model'), sandbox=started.get('sandbox'))
-        await call('turn/start', {'threadId': thread_id, 'input': [{'type': 'text', 'text': rules(cfg) + '\n\n' + cfg['prompt']}], 'approvalPolicy': 'on-request', 'approvalsReviewer': 'user'})
+        emit('session', session_id=thread_id, model=started.get('model'), effort=started.get('reasoningEffort'), sandbox=started.get('sandbox'))
+        turn_params = {'threadId': thread_id, 'input': [{'type': 'text', 'text': rules(cfg) + '\n\n' + cfg['prompt']}], 'approvalPolicy': 'on-request', 'approvalsReviewer': 'user'}
+        for key in ('model', 'effort'):
+            if cfg.get(key):
+                turn_params[key] = cfg[key]
+        await call('turn/start', turn_params)
         turn = await completed
         if turn.get('status') != 'completed':
             raise RuntimeError(str(turn.get('error') or turn.get('status')))
@@ -436,6 +537,9 @@ async def review(cfg):
     mode = cfg.get('review_mode', 'review')
     argv = [sys.executable, str(path), mode, '--host', cfg['lead'], '--repo', cfg['project'],
         '--plan', cfg['packet'], '--cli', cli_path(cfg['provider']), '--artifacts', cfg['review_dir']]
+    for key in ('model', 'effort'):
+        if cfg.get(key):
+            argv += ['--' + key, cfg[key]]
     if mode == 'inspect':
         argv += ['--builder', cfg['lead'], '--base', cfg['base']]
     if not cli_path(cfg['provider']):
