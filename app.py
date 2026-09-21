@@ -1,0 +1,815 @@
+"""Personal Windows workbench. Run start.ps1; all job data stays under .local/."""
+import argparse
+import base64
+import hashlib
+import hmac
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import mimetypes
+import os
+from pathlib import Path
+import re
+import secrets
+import sqlite3
+import stat
+import subprocess
+import sys
+import threading
+import time
+from urllib.parse import parse_qs, unquote, urlparse
+import uuid
+import webbrowser
+
+from processes import Job
+from providers import cli_path, installed_runner, redact
+
+ROOT = Path(__file__).resolve().parent
+DATA = ROOT / '.local'
+TERMINAL = {'completed', 'blocked', 'failed', 'interrupted'}
+RISKY = re.compile(r'(^|/)(?:\.github/workflows|migrations?|deploy|schema)(/|\.)|(?:^|/)(?:Dockerfile|.*config\.(?:json|toml|ya?ml))$', re.I)
+
+
+class Stopped(Exception):
+    pass
+
+
+class ReviewBlocked(Exception):
+    pass
+
+
+def canonical(path):
+    return os.path.normcase(os.path.realpath(path))
+
+
+def overlaps(a, b):
+    try:
+        return os.path.commonpath([canonical(a), canonical(b)]) in (canonical(a), canonical(b))
+    except ValueError:
+        return False
+
+
+def git(root, *args, required=True):
+    result = subprocess.run(['git', '-C', str(root), *args], capture_output=True, timeout=30, creationflags=0x08000000)
+    if result.returncode and required:
+        raise RuntimeError(result.stderr.decode('utf-8', errors='replace').strip())
+    return result.stdout if result.returncode == 0 else None
+
+
+def project_domain(path, app_root=ROOT):
+    target = Path(path)
+    if not target.is_absolute() or not target.is_dir():
+        raise ValueError('존재하는 프로젝트 폴더의 절대 경로를 입력하세요.')
+    if overlaps(target, app_root):
+        raise ValueError('실행 중인 앱 또는 앱을 포함하는 폴더는 작업 대상으로 선택할 수 없습니다.')
+    top = git(target, 'rev-parse', '--show-toplevel', required=False)
+    domain = canonical(top.decode('utf-8').strip()) if top else canonical(target)
+    if overlaps(domain, app_root):
+        raise ValueError('이 프로젝트의 Git 저장소에 실행 중인 앱이 포함되어 있습니다.')
+    return canonical(target), domain
+
+
+def route(kind, request, provider='auto', requested='auto'):
+    if kind == 'auto':
+        kind = 'research' if re.search(r'논문|연구|화학|문헌|보고서|research|paper|mechanism', request, re.I) else 'code'
+    lead = provider if provider != 'auto' else ('codex' if kind == 'code' else 'claude')
+    if kind != 'code':
+        level = 'final'
+    elif re.search(r'설계|아키텍처|배포|인증|마이그레이션|새.*앱|architecture|deploy|migration|database|schema', request, re.I):
+        level = 'full'
+    elif re.search(r'오타|문구|typo|색상', request, re.I):
+        level = 'none'
+    else:
+        level = 'final'
+    order = {'auto': -1, 'none': 0, 'final': 1, 'full': 2}
+    if order[requested] > order[level]:
+        level = requested
+    return kind, lead, level
+
+
+def observed_level(paths, current):
+    if any(RISKY.search(path.replace('\\', '/')) for path in paths):
+        return 'full'
+    return 'final' if len(paths) > 1 and current == 'none' else current
+
+
+def snapshot(root, destination):
+    """Bounded local content baseline; never call an interval delta proof of authorship."""
+    root, destination = Path(root), Path(destination)
+    destination.mkdir(parents=True, exist_ok=True)
+    names = git(root, 'ls-files', '-z', '--cached', '--others', '--exclude-standard', required=False)
+    if names is None:
+        paths = []
+        for directory, dirs, files in os.walk(root, followlinks=False):
+            dirs[:] = [d for d in dirs if d not in ('.git', '.venv', 'node_modules', '__pycache__') and not Path(directory, d).is_symlink()]
+            paths.extend(str(Path(directory, f).relative_to(root)) for f in files)
+            if len(paths) > 5000:
+                raise ValueError('기준 파일이 5,000개를 넘습니다. 더 작은 프로젝트 폴더를 선택하세요.')
+    else:
+        paths = sorted(set(p.decode('utf-8', errors='strict') for p in names.split(b'\0') if p))
+    if len(paths) > 5000:
+        raise ValueError('기준 파일이 5,000개를 넘습니다. 더 작은 작업 범위가 필요합니다.')
+    files, copied, limitations = {}, 0, ['Git-ignored files and excluded dependency directories are outside snapshot coverage.']
+    for name in paths:
+        path = root / name
+        if path.is_symlink() or not path.exists() or not path.is_file():
+            limitations.append(name + ': symlink, missing or non-regular path excluded')
+            continue
+        if not path.resolve().is_relative_to(root.resolve()):
+            limitations.append(name + ': outside-root link excluded')
+            continue
+        size = path.stat().st_size
+        if size > 128 * 1024 * 1024:
+            limitations.append(name + ': exceeds 128 MiB hash limit')
+            continue
+        with path.open('rb') as stream:
+            digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+        item = {'sha256': digest, 'size': size}
+        if size <= 1024 * 1024 and copied + size <= 20 * 1024 * 1024:
+            body = path.read_bytes()
+            try:
+                body.decode('utf-8')
+                (destination / digest).write_bytes(body)
+                item['copy'] = str(destination / digest)
+                copied += size
+            except UnicodeDecodeError:
+                pass
+        files[name] = item
+    return {'files': files, 'limitations': limitations}
+
+
+def delta(before, after):
+    a, b = before['files'], after['files']
+    return [name for name in sorted(a.keys() | b.keys()) if a.get(name, {}).get('sha256') != b.get(name, {}).get('sha256')]
+
+
+def excerpt(text, max_bytes):
+    encoded = text.encode('utf-8')
+    if len(encoded) <= max_bytes:
+        return text
+    return encoded[:max_bytes].decode('utf-8', errors='ignore') + '\n[Excerpt truncated; read the referenced full evidence file.]'
+
+
+def download_path(directory, name):
+    declared = Path(directory).absolute()
+    for ancestor in (declared, *declared.parents):
+        info = ancestor.lstat()
+        if stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & 0x400:
+            raise ValueError('연결된 결과 폴더는 사용할 수 없습니다.')
+    root = declared.resolve()
+    path = root / name
+    if not name or Path(name).is_absolute() or '..' in Path(name).parts:
+        raise ValueError('잘못된 결과 파일 경로입니다.')
+    for part in [path, *list(path.parents)[:len(Path(name).parts) - 1]]:
+        info = part.lstat()
+        if stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & 0x400:
+            raise ValueError('연결된 파일은 내려받을 수 없습니다.')
+    if not path.resolve().is_relative_to(root) or not path.is_file() or path.stat().st_nlink > 1:
+        raise ValueError('허용되지 않은 결과 파일입니다.')
+    return path
+
+
+class Store:
+    def __init__(self, path):
+        self.lock = threading.RLock()
+        self.secrets = set()
+        self.db = sqlite3.connect(path, check_same_thread=False)
+        self.db.execute('PRAGMA journal_mode=WAL')
+        self.db.executescript('CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,data TEXT NOT NULL);'
+            'CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY AUTOINCREMENT,job TEXT,at REAL,data TEXT NOT NULL);'
+            'CREATE TABLE IF NOT EXISTS questions(id TEXT PRIMARY KEY,job TEXT,data TEXT NOT NULL,status TEXT NOT NULL,answer TEXT);')
+        self.db.execute("UPDATE questions SET status='expired' WHERE status='pending'")
+        self.db.commit()
+
+    def jobs(self):
+        with self.lock:
+            return {row[0]: json.loads(row[1]) for row in self.db.execute('SELECT id,data FROM jobs')}
+
+    def save(self, job):
+        with self.lock:
+            self.db.execute('INSERT OR REPLACE INTO jobs VALUES(?,?)', (job['id'], json.dumps(job, ensure_ascii=False)))
+            self.db.commit()
+
+    def event(self, job, value):
+        with self.lock:
+            self.db.execute('INSERT INTO events(job,at,data) VALUES(?,?,?)', (job, time.time(), self.safe_json(value)))
+            self.db.commit()
+
+    def events(self, after=0, job=None, limit=500, kinds=None):
+        with self.lock:
+            if job:
+                kind_sql = ' AND json_extract(data,\'$.kind\') IN (' + ','.join('?' for _ in kinds) + ')' if kinds else ''
+                rows = list(self.db.execute('SELECT id,job,at,data FROM events WHERE job=? AND id>?' + kind_sql + ' ORDER BY id DESC LIMIT ?', (job, after, *(kinds or ()), limit)))[::-1]
+            else:
+                rows = self.db.execute('SELECT id,job,at,data FROM events WHERE id>? ORDER BY id LIMIT ?', (after, limit))
+            return [{'id': r[0], 'job': r[1], 'at': r[2], **json.loads(r[3])} for r in rows]
+
+    def question(self, job, value):
+        with self.lock:
+            self.db.execute('INSERT INTO questions VALUES(?,?,?,\'pending\',NULL)', (value['id'], job, self.safe_json(value)))
+            self.db.commit()
+
+    def safe_json(self, value):
+        body = json.dumps(redact(value), ensure_ascii=False)
+        for secret in tuple(self.secrets):
+            body = body.replace(secret, '[redacted]')
+        return body
+
+    def questions(self, job=None):
+        with self.lock:
+            rows = self.db.execute("SELECT id,job,data,status FROM questions WHERE status='pending'" + (' AND job=?' if job else ''), (job,) if job else ())
+            return [{'id': r[0], 'job': r[1], **json.loads(r[2]), 'status': r[3]} for r in rows]
+
+    def answer(self, job, qid, answer):
+        with self.lock:
+            cursor = self.db.execute("UPDATE questions SET status='answered',answer=? WHERE id=? AND job=? AND status='pending'", (json.dumps(answer, ensure_ascii=False), qid, job))
+            self.db.commit()
+            if cursor.rowcount != 1:
+                raise ValueError('이미 처리했거나 만료된 질문입니다.')
+
+    def get_answer(self, qid):
+        with self.lock:
+            row = self.db.execute('SELECT status,answer FROM questions WHERE id=?', (qid,)).fetchone()
+            return json.loads(row[1]) if row and row[0] == 'answered' else None
+
+    def expire(self, job):
+        with self.lock:
+            self.db.execute("UPDATE questions SET status='expired' WHERE job=? AND status='pending'", (job,))
+            self.db.commit()
+
+
+class Manager:
+    def __init__(self, data, port=8769, limit=2, opener=webbrowser.open):
+        self.data, self.port, self.limit = Path(data), port, limit
+        self.data.mkdir(parents=True, exist_ok=True)
+        self.store = Store(self.data / 'jobs.sqlite3')
+        self.jobs = self.store.jobs()
+        self.cv = threading.Condition(threading.RLock())
+        self.domains, self.compute, self.workers = {}, set(), {}
+        self.cancelled = set()
+        self.closing = False
+        self.token = secrets.token_urlsafe(32)
+        self.store.secrets.add(self.token)
+        self.nonce = None
+        self.opener, self.last_open = opener, 0.0
+        for job in self.jobs.values():
+            if job['status'] not in TERMINAL:
+                job.update(status='interrupted', error='앱이 종료되어 작업이 중단되었습니다. 상태 확인 후 이어서 실행하세요.')
+                self.store.save(job)
+
+    @property
+    def origin(self):
+        return f'http://127.0.0.1:{self.port}'
+
+    def reopen(self):
+        with self.cv:
+            if time.monotonic() - self.last_open < 2:
+                raise ValueError('잠시 후 다시 열어주세요.')
+            self.last_open = time.monotonic()
+            self.nonce = secrets.token_urlsafe(32)
+            self.store.secrets.add(self.nonce)
+            url = self.origin + '/#pair=' + self.nonce
+        self.opener(url)
+
+    def pair(self, nonce):
+        with self.cv:
+            if not isinstance(nonce, str) or not self.nonce or not hmac.compare_digest(nonce, self.nonce):
+                raise ValueError('연결 코드가 만료되었거나 이미 사용됐습니다. 앱 다시 열기를 눌러주세요.')
+            self.nonce = None
+            self.store.event(None, {'kind': 'paired', 'text': '새 브라우저 화면이 연결되었습니다.'})
+            return self.token
+
+    def update(self, job, **fields):
+        with self.cv:
+            if fields.get('status') == 'completed':
+                self.interrupted(job['id'])
+            job.update(**fields, updated=time.time())
+            self.store.save(job)
+            self.store.event(job['id'], {'kind': 'status', 'status': job['status'], 'phase': job.get('phase'), 'error': job.get('error')})
+            self.cv.notify_all()
+
+    def public_jobs(self):
+        with self.cv:
+            return [dict(job) for job in sorted(self.jobs.values(), key=lambda j: j['created'], reverse=True)]
+
+    def create(self, values):
+        request = values.get('request')
+        if not isinstance(request, str) or not request.strip() or len(request) > 16000:
+            raise ValueError('요청을 1~16,000자로 입력하세요.')
+        kind, lead, review = values.get('kind', 'auto'), values.get('lead', 'auto'), values.get('review', 'auto')
+        if kind not in ('auto', 'code', 'research', 'document') or lead not in ('auto', 'claude', 'codex') or review not in ('auto', 'none', 'final', 'full'):
+            raise ValueError('잘못된 작업 설정입니다.')
+        if not isinstance(values.get('project'), str) or type(values.get('allow_edit', False)) is not bool:
+            raise ValueError('프로젝트 경로와 원본 편집 설정을 확인하세요.')
+        project, domain = project_domain(values['project'])
+        kind, lead, review = route(kind, request, lead, review)
+        now = time.time()
+        job = {'id': uuid.uuid4().hex, 'request': request.strip(), 'title': request.strip().splitlines()[0][:70],
+            'project': project, 'domain': domain, 'kind': kind, 'lead': lead, 'review': review,
+            'allow_edit': kind == 'code' or values.get('allow_edit', False), 'status': 'queued', 'phase': 'queued',
+            'created': now, 'updated': now, 'session_id': None, 'plan': '', 'result': '', 'error': None,
+            'plan_approved': False, 'work_done': False, 'resuming': False}
+        with self.cv:
+            self.jobs[job['id']] = job
+            self.store.save(job)
+        self.store.event(job['id'], {'kind': 'route', 'actor': 'host', 'text': f"{kind} → {lead}; 검토: {review}. 직접 지정한 담당자는 우선 적용됩니다."})
+        self.launch(job)
+        return dict(job)
+
+    def launch(self, job):
+        threading.Thread(target=self.run, args=(job,), daemon=True, name='job-' + job['id'][:8]).start()
+
+    def stop(self, jid, reason='사용자 요청으로 중단했습니다. 기존 변경은 되돌리지 않았습니다.'):
+        with self.cv:
+            job = self.jobs[jid]
+            if job['status'] in TERMINAL:
+                return
+            self.cancelled.add(jid)
+            self.update(job, status='stopping', stop_reason=reason)
+            worker = self.workers.get(jid)
+            self.cv.notify_all()
+        if worker:
+            try:
+                worker['job'].terminate()
+            except TimeoutError:
+                self.store.event(jid, {'kind': 'diagnostic', 'text': '중단 요청을 기록했습니다. 프로세스 정리가 끝날 때까지 프로젝트 잠금을 유지합니다.'})
+
+    def resume(self, jid):
+        with self.cv:
+            job = self.jobs[jid]
+            if job['status'] not in ('interrupted', 'failed', 'blocked') or jid in self.domains:
+                raise ValueError('아직 중단 처리가 끝나지 않았거나 이어서 실행할 수 없는 상태입니다.')
+            self.cancelled.discard(jid)
+            self.update(job, status='queued', error=None, resuming=True)
+        self.launch(job)
+
+    def interrupted(self, jid):
+        if self.closing or jid in self.cancelled:
+            raise Stopped()
+
+    def acquire(self, job):
+        with self.cv:
+            while len(self.compute) >= self.limit or any(overlaps(job['domain'], domain) for domain in self.domains.values()):
+                self.interrupted(job['id'])
+                self.cv.wait(.2)
+            self.interrupted(job['id'])
+            self.domains[job['id']] = job['domain']
+            self.compute.add(job['id'])
+
+    def human(self, job, event, proc):
+        jid = job['id']
+        paused_at = time.monotonic()
+        self.store.question(jid, event)
+        with self.cv:
+            self.compute.discard(jid)
+            self.update(job, status='waiting')
+            while True:
+                self.interrupted(jid)
+                if hasattr(proc, 'poll') and proc.poll() is not None:
+                    self.store.expire(jid)
+                    raise RuntimeError('답변 대기 중 작업자가 종료되었습니다. 질문을 만료 처리했습니다.')
+                answer = self.store.get_answer(event['id'])
+                if answer is not None and len(self.compute) < self.limit:
+                    self.compute.add(jid)
+                    if jid in self.workers:
+                        self.workers[jid]['started'] += time.monotonic() - paused_at
+                        self.workers[jid]['last_output'] = time.monotonic()
+                    self.update(job, status='running')
+                    break
+                self.cv.wait(.2)
+        proc.stdin.write(json.dumps({'id': event['id'], 'answer': answer}, ensure_ascii=False) + '\n')
+        proc.stdin.flush()
+
+    def stage(self, job, phase, prompt='', **extra):
+        jid = job['id']
+        self.interrupted(jid)
+        self.update(job, status='running', phase=phase)
+        actor = extra.pop('provider', job['lead'])
+        folder = self.data / 'runs' / jid
+        artifacts = folder / 'artifacts'
+        artifacts.mkdir(parents=True, exist_ok=True)
+        cfg = {'provider': actor, 'project': job['project'], 'kind': job['kind'],
+            'mode': 'review' if phase.endswith('review') else 'work', 'prompt': prompt,
+            'readonly': phase == 'plan' or (job['kind'] != 'code' and not job['allow_edit']),
+            'session_id': job.get('session_id'), 'artifact_dir': str(artifacts), 'port': self.port,
+            'runner': os.environ.get('CLAUDEX_RUNNER'), **extra}
+        env = os.environ.copy()
+        for key in ('ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'CLAUDECODE'):
+            env.pop(key, None)
+        env['PYTHONIOENCODING'] = 'utf-8'
+        # Windows venv python.exe is a redirector. Launch the actual interpreter inside the job.
+        if sys.prefix != sys.base_prefix:
+            env['PYTHONPATH'] = str(Path(sys.prefix) / 'Lib/site-packages') + os.pathsep + env.get('PYTHONPATH', '')
+        containment = Job()
+        stderr = (folder / f'{phase}-{uuid.uuid4().hex[:8]}.stderr.log').open('w', encoding='utf-8')
+        proc = subprocess.Popen([getattr(sys, '_base_executable', sys.executable), '-X', 'utf8', '-u', str(ROOT / 'providers.py')],
+            cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr,
+            text=True, encoding='utf-8', env=env, creationflags=0x08000000)
+        result, failure, cleaned = None, None, False
+        try:
+            containment.assign(proc.pid)
+            cfg['expected_pid'] = proc.pid
+            with self.cv:
+                self.workers[jid] = {'job': containment, 'process': proc, 'started': time.monotonic(), 'last_output': time.monotonic(), 'seen_output': False}
+            proc.stdin.write(json.dumps(cfg, ensure_ascii=False) + '\n')
+            proc.stdin.flush()
+            for line in proc.stdout:
+                with self.cv:
+                    self.workers[jid].update(last_output=time.monotonic(), seen_output=True)
+                self.interrupted(jid)
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    self.store.event(jid, {'kind': 'diagnostic', 'actor': actor, 'text': '비정형 작업자 출력은 진단 로그에 남겼습니다.'})
+                    stderr.write(line)
+                    continue
+                event['actor'] = actor
+                self.store.event(jid, event)
+                if event['kind'] == 'question':
+                    self.human(job, event, proc)
+                elif event['kind'] == 'session' and event.get('session_id') and cfg['mode'] != 'review':
+                    job['session_id'] = event['session_id']
+                    self.store.save(job)
+                elif event['kind'] == 'result':
+                    result = event.get('text', '')
+                elif event['kind'] == 'failure':
+                    failure = event.get('error')
+                with self.cv:
+                    self.cv.notify_all()
+            proc.wait(timeout=10)
+            self.interrupted(jid)
+            if proc.returncode or failure or result is None:
+                raise RuntimeError(failure or f'작업자 종료 코드 {proc.returncode}. 로그와 로그인 상태를 확인하세요.')
+            return result
+        finally:
+            try:
+                containment.terminate()
+                cleaned = True
+                proc.wait(timeout=10)
+            finally:
+                stderr.close()
+                proc.stdin.close()
+                proc.stdout.close()
+                if cleaned:
+                    containment.close()
+                    with self.cv:
+                        self.workers.pop(jid, None)
+
+    def inspect(self, job, plan, before, after, name):
+        folder = self.data / 'runs' / job['id']
+        artifact_dir = folder / 'artifacts'
+        changed = delta(before, after)
+        packet = folder / (name + '-packet.md')
+        manifest = {'baseline': before, 'current': after, 'observed_interval_changes': changed,
+            'attribution': 'Interval changes are not proof of app authorship. Existing dirty edits and external changes may coexist.'}
+        proof_events = self.store.events(job=job['id'], limit=100, kinds=('tool_result', 'diagnostic'))
+        full_manifest = folder / (name + '-manifest.json')
+        full_proof = folder / (name + '-proof.json')
+        full_plan = folder / (name + '-work-order.md')
+        full_manifest.write_text(json.dumps(manifest, ensure_ascii=False), encoding='utf-8')
+        full_proof.write_text(json.dumps(proof_events, ensure_ascii=False), encoding='utf-8')
+        full_plan.write_text(plan, encoding='utf-8')
+        brief = {'changed_count': len(changed), 'baseline_files': len(before['files']), 'current_files': len(after['files']),
+            'changed_files_first_50': {path: {'before': before['files'].get(path), 'after': after['files'].get(path)} for path in changed[:50]},
+            'limitation_count': len(before['limitations']) + len(after['limitations'])}
+        body = '# Independent review packet\n\n## Full evidence (read as needed)\n' + '\n'.join(map(str, (full_manifest, full_proof, full_plan)))
+        body += '\nThe inline evidence is bounded to 180 KB; manifests, work order and proof files retain full content. Missing inspected coverage must be reported as a limitation.\n'
+        body += '\n## Original request\n' + job['request'] + '\n\n## Constraints\n' \
+            + 'Read applicable project rules directly. Use local supplied evidence only; do not search for new literature. ' \
+            + 'Do not run tests, edit, or delegate. Check actual artifacts and source files, not implementer self-assessment. ' \
+            + 'Report unsupported claims. Approval means no material issue found in the stated coverage.\n\n' \
+            + '## Work order excerpt\n' + excerpt(plan, 48000) + '\n\n## Actual artifact paths\n' \
+            + '\n'.join(str(p) for p in artifact_dir.iterdir() if p.is_file()) \
+            + '\n\n## Interval manifest excerpt\n' + excerpt(json.dumps(brief, ensure_ascii=False), 28000) \
+            + '\n\n## Latest observed output excerpt\n' + excerpt(json.dumps(proof_events[-10:], ensure_ascii=False), 28000)
+        packet.write_text(excerpt(body, 180000), encoding='utf-8')
+        reviewer = 'claude' if job['lead'] == 'codex' else 'codex'
+        review_mode = 'inspect' if name == 'final' and job['kind'] == 'code' and job.get('base') else 'review'
+        result = self.stage(job, name + '_review', provider=reviewer, lead=job['lead'], packet=str(packet),
+            review_mode=review_mode, base=job.get('base'), review_dir=str(folder / ('review-' + uuid.uuid4().hex)))
+        value = json.loads(result)
+        (artifact_dir / (name + '-review.json')).write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding='utf-8')
+        return value
+
+    def observe(self, job, before, after, artifacts):
+        paths = delta(before, after)
+        (artifacts / 'changes.json').write_text(json.dumps({'observed_interval_changes': paths,
+            'limitations': before['limitations'] + after['limitations'],
+            'attribution': 'Observed changes during the interval; not proof of exclusive app authorship.'}, ensure_ascii=False, indent=2), encoding='utf-8')
+        job['review'] = observed_level(paths, job['review'])
+        if job['review'] == 'full' and not job['plan_approved']:
+            job['remediation_required'] = True
+            self.store.save(job)
+            raise ReviewBlocked('사전 검토 없이 큰 변경이 발견됐습니다. 이어서 실행하면 현재 변경에 대한 시정 계획을 먼저 검토합니다. 사전 승인으로 표시하지 않습니다.')
+        self.store.save(job)
+
+    def run(self, job):
+        jid = job['id']
+        folder = self.data / 'runs' / jid
+        artifacts = folder / 'artifacts'
+        artifacts.mkdir(parents=True, exist_ok=True)
+        try:
+            self.acquire(job)
+            self.update(job, status='running', phase='baseline')
+            if job.get('resuming'):
+                self.store.event(jid, {'kind': 'message', 'actor': 'host', 'text': '기록된 담당자 세션을 재사용합니다.' if job.get('session_id') else '기록된 담당자 세션이 없어 새 세션으로 이어갑니다.'})
+            current = snapshot(job['domain'], folder / 'baseline-copies')
+            baseline_path = folder / 'baseline.json'
+            if job.get('resuming') and baseline_path.exists():
+                prior = json.loads(baseline_path.read_text(encoding='utf-8'))
+                self.store.event(jid, {'kind': 'message', 'actor': 'host', 'text': f'재개 전 상태를 다시 확인했습니다. 이전 기준 이후 변경 파일 {len(delta(prior, current))}개. 기존 결과를 확인하며 이어갑니다.'})
+            else:
+                baseline_path.write_text(json.dumps(current, ensure_ascii=False), encoding='utf-8')
+            before = json.loads(baseline_path.read_text(encoding='utf-8'))
+            head = git(job['domain'], 'rev-parse', 'HEAD', required=False)
+            if not job.get('base'):
+                job['base'] = head.decode().strip() if head else None
+            if job['review'] == 'full' and not job['plan_approved']:
+                while job.get('plan_review_count', 0) < 5:
+                    prompt = '계획만 작성하세요. 원본을 수정하거나 테스트를 실행하지 마세요. 요구사항, 실패 조건, 확인할 파일, 검증 명령을 포함하세요.\n\n' + job['request']
+                    if job.get('remediation_required'):
+                        prompt += '\n사전 승인 없는 변경을 이미 발견했습니다. 현재 상태와 관찰된 변경에 대한 시정 계획을 작성하세요. 사전 승인이 있었다고 말하지 마세요.\n' + json.dumps(delta(before, current), ensure_ascii=False)
+                    if job.get('plan_feedback'):
+                        prompt += '\n\n각 검토 지적에 수용/기각과 근거를 기록하고 계획에 반영하세요:\n' + job['plan_feedback']
+                    job['plan'] = self.stage(job, 'plan', prompt)
+                    (artifacts / 'plan.md').write_text(job['plan'], encoding='utf-8')
+                    verdict = self.inspect(job, job['plan'], before, current, 'plan')
+                    job['plan_review_count'] = job.get('plan_review_count', 0) + 1
+                    self.store.save(job)
+                    if verdict['verdict'] == 'APPROVED':
+                        job['plan_approved'] = True
+                        if job.get('remediation_required'):
+                            job['work_done'] = False
+                            job['final_feedback'] = None
+                        break
+                    if verdict['verdict'] == 'BLOCKED':
+                        raise RuntimeError('계획 검토 BLOCKED: ' + verdict['summary'])
+                    job['plan_feedback'] = json.dumps(verdict, ensure_ascii=False)
+                if not job['plan_approved']:
+                    self.update(job, status='blocked', error='계획 검토 5회 안에 합의하지 못했습니다. 검토 결과를 확인하세요.')
+                    return
+            if not job['work_done']:
+                prompt = job['request'] + '\n\n' + (('승인된 계획:\n' + job['plan']) if job['plan'] else '')
+                if job.get('remediation_required'):
+                    prompt += '\n이번 계획은 이미 수행된 변경에 대한 사후 시정 계획입니다. 현재 변경을 확인하고 승인된 시정만 수행하세요.'
+                if job.get('resuming'):
+                    prompt += '\n이 작업을 이어서 진행합니다. 이미 실행된 변경과 결과를 먼저 확인하고 완료된 변경을 무작정 반복하지 마세요.'
+                job['result'] = self.stage(job, 'work', prompt)
+                (artifacts / 'result.md').write_text(job['result'], encoding='utf-8')
+                job['work_done'] = True
+                self.store.save(job)
+            after = snapshot(job['domain'], folder / 'final-copies')
+            self.observe(job, before, after, artifacts)
+            if job['review'] != 'none':
+                if job.get('final_review_count', 0) >= 2:
+                    raise ReviewBlocked('최종 검토 2회 한도에 도달했습니다. 결과와 남은 지적을 확인하고 별도 후속 작업으로 범위를 정하세요.')
+                while job.get('final_review_count', 0) < 2:
+                    if job.get('final_feedback'):
+                        job['result'] = self.stage(job, 'work', '최종 검토의 지적별 수용/기각과 근거를 판단하고 짧은 진행 메시지에 기록하세요. 타당한 지적을 고치고 관련 검증을 수행하세요. 자료가 부족하면 질문하세요. 최종 응답은 원래 요청한 형식의 산출물만 포함하세요. 지적 처분이나 작업 보고를 최종 산출물에 덧붙이지 마세요.\n' + job['final_feedback'])
+                        (artifacts / 'result.md').write_text(job['result'], encoding='utf-8')
+                        after = snapshot(job['domain'], folder / 'final-copies')
+                        self.observe(job, before, after, artifacts)
+                        job['final_feedback'] = None
+                        self.store.save(job)
+                    verdict = self.inspect(job, job['plan'] or job['request'], before, after, 'final')
+                    job['final_review_count'] = job.get('final_review_count', 0) + 1
+                    self.store.save(job)
+                    fresh = snapshot(job['domain'], folder / 'review-copies')
+                    if delta(after, fresh):
+                        self.update(job, status='blocked', error='검토 중 프로젝트 파일이 변경됐습니다. 현재 검토를 승인으로 적용할 수 없습니다.')
+                        return
+                    if verdict['verdict'] == 'APPROVED':
+                        break
+                    if verdict['verdict'] == 'BLOCKED' or job['final_review_count'] == 2:
+                        self.update(job, status='blocked', error=verdict['summary'])
+                        return
+                    job['final_feedback'] = json.dumps(verdict, ensure_ascii=False)
+                    self.store.save(job)
+            self.update(job, status='completed', phase='done', error=None)
+        except Stopped:
+            self.update(job, status='interrupted', error=job.get('stop_reason') or '앱 종료로 중단했습니다. 기존 변경은 되돌리지 않았습니다.')
+        except ReviewBlocked as exc:
+            self.update(job, status='blocked', error=str(exc))
+        except Exception as exc:
+            self.update(job, status='failed', error=str(exc))
+        finally:
+            self.store.expire(jid)
+            with self.cv:
+                self.compute.discard(jid)
+                if jid not in self.workers:
+                    self.domains.pop(jid, None)
+                else:
+                    self.update(job, status='blocked', error='작업자 정리가 확인되지 않아 프로젝트 잠금을 유지합니다. 앱을 종료해 프로세스를 정리하세요.')
+                self.cv.notify_all()
+
+    def check_timeouts(self, now):
+        with self.cv:
+            overdue = [(jid, worker['seen_output']) for jid, worker in self.workers.items()
+                if self.jobs[jid]['status'] not in ('waiting', 'stopping')
+                and now - worker['last_output'] > (1800 if worker['seen_output'] else 300)]
+        for jid, initialized in overdue:
+            reason = '30분간 작업자 출력이 없어 중단했습니다.' if initialized else '5분 안에 작업자가 시작 출력을 보내지 않아 중단했습니다.'
+            self.store.event(jid, {'kind': 'diagnostic', 'text': reason})
+            self.stop(jid, reason=reason)
+
+    def watchdog(self):
+        while not self.closing:
+            self.check_timeouts(time.monotonic())
+            time.sleep(1)
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = 'HTTP/1.1'
+
+    @property
+    def manager(self):
+        return self.server.manager
+
+    def log_message(self, *_args):
+        pass  # Never log authorization headers, bodies, pairing fragments or query strings.
+
+    def reply(self, value, status=200):
+        body = json.dumps(value, ensure_ascii=False).encode('utf-8')
+        self.headers_out(status, 'application/json; charset=utf-8', len(body))
+        self.wfile.write(body)
+
+    def headers_out(self, status, content_type, length=None, attachment=None):
+        self.send_response(status)
+        self.send_header('Content-Type', content_type)
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        self.send_header('Referrer-Policy', 'no-referrer')
+        self.send_header('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+        if length is not None:
+            self.send_header('Content-Length', str(length))
+        if attachment:
+            from urllib.parse import quote
+            self.send_header('Content-Disposition', "attachment; filename*=UTF-8''" + quote(attachment))
+        self.end_headers()
+
+    def boundary(self, auth=True, mutation=False):
+        if self.headers.get('Host') != f'127.0.0.1:{self.manager.port}':
+            raise PermissionError('잘못된 Host입니다.')
+        site = self.headers.get('Sec-Fetch-Site')
+        if site in ('cross-site', 'same-site'):
+            raise PermissionError('다른 웹사이트의 요청은 허용하지 않습니다.')
+        origin = self.headers.get('Origin')
+        if (mutation and origin != self.manager.origin) or (origin and origin != self.manager.origin):
+            raise PermissionError('같은 앱 화면에서 요청하세요.')
+        if auth and not hmac.compare_digest(self.headers.get('Authorization', ''), 'Bearer ' + self.manager.token):
+            raise PermissionError('앱 화면을 다시 연결하세요.')
+
+    def do_GET(self):
+        try:
+            url = urlparse(self.path)
+            path = unquote(url.path)
+            self.boundary(auth=path.startswith('/api/') and path != '/api/health')
+            if path == '/api/health':
+                return self.reply({'app': 'claudex-workbench', 'version': '0.1.0'})
+            if path in ('/', '/app.js', '/style.css'):
+                filename = 'index.html' if path == '/' else path[1:]
+                data = (ROOT / 'static' / filename).read_bytes()
+                self.headers_out(200, mimetypes.guess_type(filename)[0] or 'text/plain', len(data))
+                self.wfile.write(data)
+            elif path == '/api/jobs':
+                self.reply({'jobs': self.manager.public_jobs(), 'questions': self.manager.store.questions(), 'limit': self.manager.limit,
+                    'providers': {p: bool(cli_path(p)) for p in ('claude', 'codex')}})
+            elif re.fullmatch(r'/api/jobs/[a-f0-9]{32}', path):
+                jid = path.rsplit('/', 1)[-1]
+                job = self.manager.jobs[jid]
+                directory = self.manager.data / 'runs' / jid / 'artifacts'
+                self.reply({'job': dict(job), 'events': self.manager.store.events(job=jid, limit=10000),
+                    'questions': self.manager.store.questions(jid), 'artifacts': [p.name for p in directory.iterdir() if p.is_file()] if directory.exists() else []})
+            elif path.startswith('/api/artifacts/'):
+                bits = path.split('/', 4)
+                if len(bits) != 5 or not re.fullmatch('[a-f0-9]{32}', bits[3]) or bits[3] not in self.manager.jobs:
+                    raise ValueError('잘못된 결과 파일입니다.')
+                file = download_path(self.manager.data / 'runs' / bits[3] / 'artifacts', bits[4])
+                data = file.read_bytes()
+                self.headers_out(200, 'application/octet-stream', len(data), file.name)
+                self.wfile.write(data)
+            elif path == '/api/events':
+                after = int(parse_qs(url.query).get('after', ['0'])[0])
+                if after < 0:
+                    raise ValueError('잘못된 이벤트 위치입니다.')
+                self.headers_out(200, 'application/x-ndjson; charset=utf-8')
+                deadline = time.monotonic() + 25
+                while time.monotonic() < deadline and not self.manager.closing:
+                    events = self.manager.store.events(after=after)
+                    for event in events:
+                        self.wfile.write((json.dumps(event, ensure_ascii=False) + '\n').encode())
+                        after = event['id']
+                    if not events:
+                        self.wfile.write(b'{"heartbeat":true}\n')
+                    self.wfile.flush()
+                    with self.manager.cv:
+                        self.manager.cv.wait(.5)
+                self.close_connection = True
+            else:
+                self.reply({'error': '찾을 수 없습니다.'}, 404)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except PermissionError as exc:
+            self.reply({'error': str(exc)}, 403)
+        except (KeyError, ValueError, FileNotFoundError) as exc:
+            self.reply({'error': str(exc)}, 400)
+
+    def do_POST(self):
+        try:
+            path = urlparse(self.path).path
+            self.boundary(auth=path not in ('/api/pair', '/api/reopen'), mutation=True)
+            length = int(self.headers.get('Content-Length', '0'))
+            if length < 0 or length > 200000 or self.headers.get_content_type() != 'application/json':
+                raise ValueError('JSON 요청의 크기 또는 형식이 잘못됐습니다.')
+            values = json.loads(self.rfile.read(length) or b'{}')
+            if not isinstance(values, dict):
+                raise ValueError('JSON 객체가 필요합니다.')
+            if path == '/api/pair':
+                self.reply({'token': self.manager.pair(values.get('nonce'))})
+            elif path == '/api/reopen':
+                self.manager.reopen()
+                self.reply({'opened': True})
+            elif path == '/api/jobs':
+                self.reply(self.manager.create(values), 201)
+            elif path == '/api/settings':
+                limit = values.get('limit')
+                if type(limit) is not int or not 1 <= limit <= 4:
+                    raise ValueError('동시 실행 한도는 1~4입니다.')
+                with self.manager.cv:
+                    self.manager.limit = limit
+                    self.manager.cv.notify_all()
+                self.reply({'limit': limit})
+            elif re.fullmatch(r'/api/jobs/[a-f0-9]{32}/(stop|resume|answer)', path):
+                _, _, _, jid, action = path.split('/')
+                if jid not in self.manager.jobs:
+                    raise KeyError('없는 작업입니다.')
+                if action == 'stop':
+                    self.manager.stop(jid)
+                elif action == 'resume':
+                    self.manager.resume(jid)
+                else:
+                    qid, answer = values.get('question'), values.get('answer')
+                    if not isinstance(qid, str) or not isinstance(answer, dict):
+                        raise ValueError('질문과 답변 형식을 확인하세요.')
+                    if 'approved' in answer and type(answer['approved']) is not bool:
+                        raise ValueError('승인 여부는 참 또는 거짓이어야 합니다.')
+                    if not isinstance(answer.get('text', ''), str) or not isinstance(answer.get('values', {}), dict):
+                        raise ValueError('답변 형식이 잘못됐습니다.')
+                    question = next((q for q in self.manager.store.questions(jid) if q['id'] == qid), None)
+                    if not question:
+                        raise ValueError('이미 처리했거나 만료된 질문입니다.')
+                    if question['question_type'] == 'input' and not answer.get('text', '').strip():
+                        raise ValueError('답변을 입력하세요.')
+                    if question['question_type'] in ('approval', 'form') and 'approved' not in answer:
+                        raise ValueError('허용 여부를 선택하세요.')
+                    if question['question_type'] == 'questions':
+                        required = [q.get('id') or q['question'] for q in question.get('questions', [])]
+                        if any(not isinstance(answer.get('values', {}).get(key), str) or not answer['values'][key].strip() for key in required):
+                            raise ValueError('모든 질문에 답변하세요.')
+                    if question['question_type'] == 'form' and answer.get('approved') is True:
+                        import jsonschema
+                        try:
+                            jsonschema.validate(answer.get('values', {}), question.get('schema', {}))
+                        except jsonschema.ValidationError as exc:
+                            raise ValueError('요청 양식과 답변 형식이 다릅니다: ' + exc.message) from exc
+                    self.manager.store.answer(jid, qid, answer)
+                    with self.manager.cv:
+                        self.manager.cv.notify_all()
+                self.reply({'ok': True})
+            else:
+                self.reply({'error': '찾을 수 없습니다.'}, 404)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except PermissionError as exc:
+            self.reply({'error': str(exc)}, 403)
+        except (KeyError, ValueError, OSError) as exc:
+            self.reply({'error': str(exc)}, 400)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--port', type=int, default=8769)
+    parser.add_argument('--open', action='store_true')
+    args = parser.parse_args()
+    DATA.mkdir(exist_ok=True)
+    backend_job = Job()
+    backend_job.assign(os.getpid())
+    manager = Manager(DATA, args.port)
+    server = ThreadingHTTPServer(('127.0.0.1', args.port), Handler)
+    server.daemon_threads = True
+    server.manager = manager
+    threading.Thread(target=manager.watchdog, daemon=True).start()
+    if args.open:
+        manager.reopen()
+    print(f'Claudex Workbench: {manager.origin} (pair using start.ps1)', flush=True)
+    try:
+        server.serve_forever()
+    finally:
+        manager.closing = True
+        with manager.cv:
+            manager.cv.notify_all()
+        server.server_close()
+        # The process-held Job Object closes on process exit and contains all descendants.
+
+
+if __name__ == '__main__':
+    main()

@@ -6,3 +6,10 @@ __pycache__/
 .env.*
 *.log
 local.config.json
+*.db
+*.sqlite*
+*-wal
+*-shm
+work/
+transcripts/
+run-artifacts/

@@ -1,0 +1,250 @@
+"""Offline boundary/state checks. Stubbed provider results here are not live-model proof."""
+import ctypes
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from app import Manager, Handler, ThreadingHTTPServer, project_domain, overlaps, snapshot, delta, download_path, route, observed_level
+from processes import Job
+from providers import redact
+
+
+def alive(pid):
+    api = ctypes.WinDLL('kernel32', use_last_error=True)
+    api.OpenProcess.restype = ctypes.c_void_p
+    api.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+    api.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+    api.CloseHandle.argtypes = [ctypes.c_void_p]
+    handle = api.OpenProcess(0x1000, False, pid)
+    if not handle:
+        return False
+    code = ctypes.c_ulong()
+    try:
+        return bool(api.GetExitCodeProcess(handle, ctypes.byref(code))) and code.value == 259
+    finally:
+        api.CloseHandle(handle)
+
+
+def contained_child(job):
+    worker = subprocess.Popen([sys.executable, __file__, '--worker'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, creationflags=0x08000000)
+    job.assign(worker.pid)
+    worker.stdin.write('start\n')
+    worker.stdin.flush()
+    pid = int(worker.stdout.readline())
+    worker.wait(timeout=10)
+    return pid
+
+
+class WorkbenchTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.project = self.root / 'project'
+        self.project.mkdir()
+        self.opened = []
+        self.manager = Manager(self.root / 'data', opener=self.opened.append)
+        self.manager.launch = lambda _job: None
+
+    def tearDown(self):
+        self.manager.closing = True
+        with self.manager.cv:
+            self.manager.cv.notify_all()
+        self.manager.store.db.close()
+        self.temp.cleanup()
+
+    def create(self, project=None, **values):
+        created = self.manager.create({'project': str(project or self.project), 'request': '제공한 연구 자료 검토', 'kind': 'research', **values})
+        return self.manager.jobs[created['id']]
+
+    def test_routing_and_observed_escalation(self):
+        self.assertEqual(route('research', '검토')[1:], ('claude', 'final'))
+        self.assertEqual(route('code', '오타 수정')[1:], ('codex', 'none'))
+        self.assertEqual(route('code', '배포 구조 설계')[2], 'full')
+        self.assertEqual(route('research', '검토', 'codex')[1], 'codex')
+        self.assertEqual(observed_level(['a.py', 'b.py'], 'none'), 'final')
+        self.assertEqual(observed_level(['migrations/001.sql'], 'final'), 'full')
+
+    def test_git_siblings_and_mixed_parent_overlap(self):
+        subprocess.run(['git', 'init', str(self.project)], check=True, capture_output=True)
+        a, b = self.project / 'a', self.project / 'b'
+        a.mkdir(); b.mkdir()
+        _, domain_a = project_domain(str(a))
+        _, domain_b = project_domain(str(b))
+        self.assertEqual(domain_a, domain_b)
+        self.assertTrue(overlaps(str(self.root), domain_a))
+        with self.assertRaises(ValueError):
+            project_domain(str(self.project), app_root=a)
+
+    def test_dirty_baseline_and_observed_delta(self):
+        p = self.project / 'a.txt'
+        p.write_text('already edited by the user', encoding='utf-8')
+        before = snapshot(self.project, self.root / 'before')
+        p.write_text('already edited by the user\napp change', encoding='utf-8')
+        after = snapshot(self.project, self.root / 'after')
+        self.assertEqual(delta(before, after), ['a.txt'])
+        self.assertEqual(Path(before['files']['a.txt']['copy']).read_text(), 'already edited by the user')
+
+    def test_artifact_escape_and_hardlink(self):
+        artifacts = self.root / 'artifacts'; artifacts.mkdir()
+        (artifacts / 'report.md').write_text('ok')
+        self.assertEqual(download_path(artifacts, 'report.md').name, 'report.md')
+        with self.assertRaises(ValueError):
+            download_path(artifacts, '../project/a.txt')
+        private = self.root / 'private.txt'; private.write_text('private')
+        os.link(private, artifacts / 'link.txt')
+        with self.assertRaises(ValueError):
+            download_path(artifacts, 'link.txt')
+
+    def test_stale_questions_and_restart(self):
+        job = self.create()
+        self.manager.update(job, status='running')
+        self.manager.store.question(job['id'], {'id': 'q', 'question_type': 'input', 'message': 'old'})
+        restarted = Manager(self.root / 'data', opener=self.opened.append)
+        try:
+            self.assertEqual(restarted.jobs[job['id']]['status'], 'interrupted')
+            self.assertEqual(restarted.store.questions(), [])
+            with self.assertRaises(ValueError):
+                restarted.store.answer(job['id'], 'q', {'text': 'stale'})
+        finally:
+            restarted.store.db.close()
+
+    def test_question_wait_frees_slot_not_domain_and_answer_once(self):
+        self.manager.limit = 1
+        first = self.create()
+        second_root = self.root / 'other'; second_root.mkdir()
+        second = self.create(second_root)
+        self.manager.acquire(first)
+        fake = type('InputSink', (), {'stdin': io.StringIO()})()
+        errors = []
+        def ask():
+            try:
+                self.manager.human(first, {'id': 'question', 'question_type': 'input', 'message': 'choose'}, fake)
+            except Exception as exc:
+                errors.append(exc)
+        thread = threading.Thread(target=ask); thread.start()
+        deadline = time.monotonic() + 3
+        while first['status'] != 'waiting' and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertEqual(first['status'], 'waiting')
+        self.assertIn(first['id'], self.manager.domains)
+        self.manager.acquire(second)
+        self.manager.store.answer(first['id'], 'question', {'text': 'choice'})
+        with self.assertRaises(ValueError):
+            self.manager.store.answer(first['id'], 'question', {'text': 'duplicate'})
+        time.sleep(.05)
+        self.assertEqual(fake.stdin.getvalue(), '')
+        with self.manager.cv:
+            self.manager.compute.discard(second['id'])
+            self.manager.cv.notify_all()
+        thread.join(timeout=3)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(json.loads(fake.stdin.getvalue())['answer']['text'], 'choice')
+
+    def test_pairing_and_reopen_do_not_interrupt_jobs(self):
+        job = self.create(); self.manager.update(job, status='waiting')
+        self.manager.reopen()
+        nonce = self.opened[-1].split('#pair=')[1]
+        token = self.manager.pair(nonce)
+        with self.assertRaises(ValueError): self.manager.pair(nonce)
+        self.manager.last_open = 0
+        self.manager.reopen()
+        second = self.manager.pair(self.opened[-1].split('#pair=')[1])
+        self.assertEqual(token, second)
+        self.assertEqual(job['status'], 'waiting')
+
+    def test_review_revise_never_completes(self):
+        job = self.create()
+        self.manager.stage = lambda *_args, **_kwargs: 'OFFLINE TEST STUB'
+        self.manager.inspect = lambda *_args: {'verdict': 'REVISE', 'summary': 'missing evidence', 'findings': []}
+        self.manager.run(job)
+        self.assertEqual(job['status'], 'blocked')
+        self.assertEqual(job['error'], 'missing evidence')
+        self.assertNotIn(job['id'], self.manager.domains)
+
+    def test_unplanned_high_impact_change_blocks_delivery(self):
+        job = self.create(kind='code', request='표시 문구 개선')
+        def stage(*_args, **_kwargs):
+            (self.project / 'config.json').write_text('{}')
+            return 'OFFLINE TEST STUB'
+        self.manager.stage = stage
+        self.manager.run(job)
+        self.assertEqual(job['status'], 'blocked')
+        self.assertIn('사전 검토', job['error'])
+
+    def test_http_token_origin_and_bootstrap(self):
+        server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.manager.port = server.server_address[1]
+        server.manager = self.manager
+        thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
+        def request(path, body=None, headers=None):
+            hdr = {'Origin': self.manager.origin, **(headers or {})}
+            data = None if body is None else json.dumps(body).encode()
+            if data is not None: hdr['Content-Type'] = 'application/json'
+            return urlopen(Request(self.manager.origin + path, data=data, headers=hdr), timeout=3)
+        try:
+            with request('/') as response:
+                self.assertNotIn(self.manager.token.encode(), response.read())
+            with self.assertRaises(HTTPError) as err: request('/api/jobs')
+            self.assertEqual(err.exception.code, 403)
+            auth = {'Authorization': 'Bearer ' + self.manager.token}
+            with request('/api/jobs', headers=auth) as response:
+                self.assertEqual(json.load(response)['jobs'], [])
+            with self.assertRaises(HTTPError): request('/api/settings', {'limit': 3}, {**auth, 'Origin': 'http://127.0.0.1:3000'})
+            with self.assertRaises(HTTPError): request('/api/jobs', headers={**auth, 'Sec-Fetch-Site': 'same-site'})
+            with self.assertRaises(HTTPError): request('/api/settings', {'limit': True}, auth)
+            with request('/api/reopen', {}) as response:
+                raw = response.read()
+                self.assertNotIn(self.manager.token.encode(), raw)
+                self.assertNotIn(self.manager.nonce.encode(), raw)
+            with request('/') as response:
+                raw = response.read()
+                self.assertNotIn(self.manager.token.encode(), raw)
+                self.assertNotIn(self.manager.nonce.encode(), raw)
+        finally:
+            server.shutdown(); server.server_close(); thread.join(timeout=3)
+
+    def test_secret_shaped_fields_are_redacted(self):
+        self.assertEqual(redact({'api_key': 'value', 'usage': {'input_tokens': 42}}), {'api_key': '[redacted]', 'usage': {'input_tokens': 42}})
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows-only containment')
+    def test_detached_process_stop_and_backend_crash(self):
+        job = Job()
+        try:
+            pid = contained_child(job)
+            self.assertTrue(alive(pid))
+            job.terminate()
+            self.assertEqual(job.active(), 0)
+            self.assertFalse(alive(pid))
+        finally:
+            job.close()
+        parent = subprocess.Popen([sys.executable, __file__, '--crash'], stdout=subprocess.PIPE, text=True, creationflags=0x08000000)
+        child = int(parent.stdout.readline())
+        parent.wait(timeout=10)
+        deadline = time.monotonic() + 5
+        while alive(child) and time.monotonic() < deadline: time.sleep(.02)
+        self.assertFalse(alive(child))
+
+
+if __name__ == '__main__':
+    if '--worker' in sys.argv:
+        assert sys.stdin.readline().strip() == 'start'
+        child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(300)'], creationflags=0x00000008, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        print(child.pid, flush=True)
+    elif '--crash' in sys.argv:
+        root = Job(); root.assign(os.getpid())
+        nested = Job()
+        print(contained_child(nested), flush=True)
+        os._exit(17)
+    else:
+        unittest.main()

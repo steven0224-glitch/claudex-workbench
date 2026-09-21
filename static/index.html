@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="ko">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Claudex Workbench</title><link rel="stylesheet" href="/style.css"><script src="/app.js" defer></script></head>
+<body>
+<div class="workspace">
+  <aside class="sidebar" id="sidebar">
+    <a class="brand" href="/"><span class="brand-mark" aria-hidden="true"><i></i><i></i></span><span>Claudex<small>WORKBENCH</small></span></a>
+    <button class="primary new-job" id="new-job">＋ 새 작업</button>
+    <div class="section-label">함께 하는 작업 <span id="job-count">0</span></div>
+    <nav id="job-list" aria-label="작업 목록"><p class="quiet">아직 등록한 작업이 없습니다.</p></nav>
+    <div class="sidebar-footer"><div class="connection"><span id="connection-dot"></span><span id="connection">연결 확인 중</span></div><div id="providers" class="quiet">이 PC에서 실행합니다.</div><label class="limit-label">동시 실행 <select id="limit" aria-label="동시 실행 한도"><option>1</option><option selected>2</option><option>3</option><option>4</option></select></label></div>
+  </aside>
+  <main>
+    <header class="topbar"><button class="icon-button mobile-menu" id="menu" aria-label="작업 목록 열기" aria-expanded="false">☰</button><span class="breadcrumb">나의 작업실 <span>/</span> 공동 작업</span><span class="local-label">● 로컬 실행</span></header>
+    <div id="notice" role="status" aria-live="polite" hidden></div>
+    <section id="pairing" hidden class="empty-state"><div class="pair-mark" aria-hidden="true">↔</div><h1>작업실에 연결하세요</h1><p>이 PC에서 앱 화면을 다시 열면 진행 중인 작업에 연결됩니다.</p><button class="primary" id="reopen">이 PC에서 앱 다시 열기</button><p class="quiet" id="pair-error"></p></section>
+    <section id="welcome" class="empty-state" hidden><div class="pair-mark" aria-hidden="true"><span>Claude</span><b>↔</b><span>Codex</span></div><h1>무엇을 함께 할까요?</h1><p>요청을 맡기고, 두 작업자의 진행과 검토를 한곳에서 확인하세요.<br>결정이 필요한 순간에는 여기에서 질문을 받습니다.</p><button class="primary" id="welcome-new">첫 작업 시작하기</button><button class="text-button" id="research-example">연구 검토 예시로 시작</button></section>
+    <section id="job-view" hidden>
+      <div class="job-heading"><div><div class="eyebrow" id="job-type"></div><h1 id="job-title"></h1><p class="project-path" id="project-path"></p></div><div class="job-actions"><span class="status-badge" id="job-status"></span><button class="secondary" id="stop">중단</button><button class="secondary" id="resume" hidden>이어서 실행</button></div></div>
+      <div class="participants"><span class="person" id="lead-label"></span><span class="handoff-arrow" aria-hidden="true">↔</span><span class="person" id="reviewer-label"></span><span class="phase-label" id="phase"></span></div>
+      <div class="work-columns"><div class="main-column"><div class="tabs" role="tablist" aria-label="작업 내용"><button role="tab" aria-selected="true" data-view="timeline">작업 기록</button><button role="tab" aria-selected="false" data-view="result">결과</button><button role="tab" aria-selected="false" data-view="review">검토</button></div><section id="timeline" role="tabpanel" aria-label="작업 기록"></section><section id="result" role="tabpanel" aria-label="결과" hidden></section><section id="review" role="tabpanel" aria-label="검토" hidden></section></div>
+      <aside class="context-rail"><section><div class="rail-heading"><h2>나에게 온 질문</h2><span id="question-count">0</span></div><div id="questions"><p class="quiet">지금 답할 질문이 없습니다.</p></div></section><section><h2>결과 파일</h2><div id="artifacts"><p class="quiet">생성된 파일이 여기에 모입니다.</p></div></section><section><h2>작업 기준</h2><p class="quiet" id="policy"></p><details class="original-request"><summary>처음 요청 보기</summary><p id="original-request"></p></details></section></aside></div>
+    </section>
+  </main>
+</div>
+<dialog id="compose"><form id="job-form"><div class="dialog-heading"><div><span class="eyebrow">NEW TASK</span><h2>새 작업 맡기기</h2></div><button type="button" class="icon-button" id="close-compose" aria-label="닫기">×</button></div><label for="request">어떤 결과가 필요한가요?</label><textarea id="request" rows="6" required maxlength="16000" placeholder="목표와 확인하고 싶은 내용을 적어주세요."></textarea><label for="project">프로젝트·자료 폴더</label><input id="project" required placeholder="C:\Projects\example" autocomplete="off"><p class="field-help">관련 자료를 찾아 읽습니다. 같은 프로젝트의 작업은 순서대로 실행합니다. 기본 배정: 개발 → Codex, 연구·문서 → Claude. 직접 지정할 수 있습니다.</p><div class="form-grid"><label>작업 종류<select id="kind"><option value="auto">요청에서 자동 판단<option value="code">개발</option><option value="research">조사·연구</option><option value="document">문서</option></select></label><label>주 담당자<select id="lead"><option value="auto">자동 배정</option><option value="claude">Claude</option><option value="codex">Codex</option></select></label><label>검토 범위<select id="review-mode"><option value="auto">작업 영향에 따라 자동<option value="final">최종 검토 포함<option value="full">계획 + 최종 검토<option value="none">작은 수정: 담당자 검증</option></select></label></div><label class="check-label"><input id="allow-edit" type="checkbox">연구·문서 작업에서 원본 편집도 허용</label><p class="field-help">연구는 제공된 자료를 사용합니다. 새 문헌이 필요하면 먼저 요청합니다.<br>개발은 원본 폴더에서 수정하며, 변경의 영향이 크면 검토 범위가 늘어납니다.</p><div class="form-error" id="form-error" role="alert"></div><div class="dialog-footer"><span>기존 CLI 로그인과 도구 설정을 사용합니다.</span><button type="submit" class="primary" id="submit-job">작업 시작 ↗</button></div></form></dialog>
+</body></html>

@@ -1,0 +1,427 @@
+"""Startup-gated provider worker. The parent supplies config only after containment."""
+import asyncio
+import dataclasses
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import sys
+import uuid
+
+SENSITIVE = {'authorization', 'api_key', 'access_token', 'refresh_token', 'password', 'secret', 'client_secret', 'bearer_token'}
+
+
+def redact(value):
+    if isinstance(value, dict):
+        return {k: '[redacted]' if k.lower() in SENSITIVE else redact(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [redact(v) for v in value]
+    if isinstance(value, str):
+        return re.sub(r'#pair=[A-Za-z0-9_-]+|\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,})', '[redacted]', value)
+    return value
+
+
+def emit(kind, **data):
+    if kind in ('tool', 'tool_result', 'diagnostic', 'hook', 'environment'):
+        data = bounded(data)
+    print(json.dumps(redact({'kind': kind, **data}), ensure_ascii=False, default=str), flush=True)
+
+
+def bounded(value):
+    if isinstance(value, dict):
+        if value.get('type') in ('image', 'audio'):
+            return {'type': value['type'], 'omitted': 'Binary media not retained in the timeline.'}
+        return {k: bounded(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [bounded(v) for v in value[:100]] + (['[remaining items omitted]'] if len(value) > 100 else [])
+    if isinstance(value, str) and len(value) > 64000:
+        return value[:64000] + '\n[Timeline excerpt truncated at 64,000 characters; inspect the source for full evidence.]'
+    return value
+
+
+def final_answer(messages):
+    answer = [text for phase, text in messages if phase == 'final_answer']
+    if not answer:
+        answer = [text for phase, text in messages if phase is None][-1:]
+    if not answer:
+        raise RuntimeError('Codex completed without a final answer message.')
+    return '\n\n'.join(answer)
+
+
+def installed_runner(path=None):
+    path = Path(path or Path.home() / '.agents/skills/claudex-loop/scripts/runner.py')
+    if not path.is_file():
+        raise RuntimeError('claudex-loop runner not found. Install the skill or set CLAUDEX_RUNNER.')
+    spec = importlib.util.spec_from_file_location('claudex_installed_runner', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module, path
+
+
+def cli_path(provider):
+    configured = os.environ.get('CLAUDEX_' + provider.upper() + '_CLI')
+    candidates = [configured] if configured else []
+    if provider == 'claude':
+        candidates += [str(Path.home() / '.local/bin/claude.exe'), shutil.which('claude')]
+    else:
+        candidates += [str(Path.home() / 'AppData/Roaming/npm/codex.cmd'), shutil.which('codex')]
+    return next((str(Path(p).resolve()) for p in candidates if p and Path(p).is_file()), None)
+
+
+class Bridge:
+    def __init__(self):
+        self.pending = {}
+
+    async def listen(self):
+        while line := await asyncio.to_thread(sys.stdin.readline):
+            try:
+                value = json.loads(line)
+                future = self.pending.get(value.get('id'))
+                if future and not future.done():
+                    future.set_result(value.get('answer', {}))
+            except (ValueError, TypeError):
+                emit('diagnostic', text='Ignored malformed host response.')
+
+    async def ask(self, kind, message, **fields):
+        qid = uuid.uuid4().hex
+        future = asyncio.get_running_loop().create_future()
+        self.pending[qid] = future
+        emit('question', id=qid, question_type=kind, message=message, **fields)
+        try:
+            return await future
+        finally:
+            self.pending.pop(qid, None)
+
+
+def rules(cfg):
+    research = cfg['kind'] != 'code'
+    return (
+        'You are working inside Claudex Workbench for its user. Respond in Korean unless requested otherwise. '
+        'Read applicable project rules and relevant local files. Give short observable progress updates; do not reveal hidden reasoning. '
+        'Do not operate the workbench server, its credentials, its own files, global CLI configuration, or approvals yourself. '
+        'Use the workbench ask_user tool for consequential choices or missing input; do independent work before blocking. '
+        'Do not commit, push, publish, deploy, buy, or message anyone unless the original task explicitly authorizes that specific action. '
+        'Preserve existing user edits. Do not reset, clean or stash. Never claim checks passed without observed command output. '
+        + ('Use supplied local material only. Do not search for new literature or silently fetch external sources. '
+           'If material is missing, ask which claim needs evidence, why current material is insufficient, and what source is required. '
+           'Distinguish source facts, inferences and unvalidated hypotheses. Cite inspected file paths and pages; disclose extraction gaps. '
+           'Preserve research history. Return a complete report; the application saves it as a Markdown artifact. '
+           if research else '')
+        + ('This phase is planning/read-only: do not modify project files. ' if cfg.get('readonly') else '')
+        + f"Selected project: {cfg['project']}. Artifact directory, if writing artifacts is explicitly permitted: {cfg['artifact_dir']}. "
+    )
+
+
+async def claude(cfg, bridge):
+    from claude_agent_sdk import (ClaudeSDKClient, ClaudeAgentOptions, create_sdk_mcp_server, tool,
+        HookMatcher, PermissionResultAllow, PermissionResultDeny, AssistantMessage, UserMessage,
+        SystemMessage, ResultMessage, TextBlock, ToolUseBlock, ToolResultBlock)
+
+    executable = cli_path('claude')
+    if not executable or Path(executable).suffix.lower() in ('.cmd', '.bat'):
+        raise RuntimeError('A native Claude CLI is required. Set CLAUDEX_CLAUDE_CLI to claude.exe.')
+    research = cfg['kind'] != 'code'
+    readonly = cfg.get('readonly', False)
+
+    @tool('ask_user', 'Ask the workbench user for a decision or missing material. Only block when necessary.',
+          {'type': 'object', 'properties': {'question': {'type': 'string'}, 'options': {'type': 'array', 'items': {'type': 'string'}}}, 'required': ['question']})
+    async def ask_user(args):
+        answer = await bridge.ask('input', args['question'], options=args.get('options', []))
+        return {'content': [{'type': 'text', 'text': answer.get('text', '')}]}
+
+    def deny(reason):
+        return {'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'permissionDecision': 'deny', 'permissionDecisionReason': reason}}
+
+    async def gate(data, tool_id, context):
+        name, inputs = data.get('tool_name', ''), data.get('tool_input', {})
+        emit('tool', name=name, input=inputs, tool_id=tool_id)
+        if f"127.0.0.1:{cfg['port']}" in json.dumps(inputs):
+            return deny('Agents must not operate the workbench control endpoint.')
+        if research and name in ('WebSearch', 'WebFetch'):
+            return deny('Supplied-material policy. Ask the user for the missing literature instead.')
+        if readonly and name in ('Write', 'Edit', 'MultiEdit', 'NotebookEdit'):
+            return deny('This phase is read-only. Return the report for the host to save.')
+        if name == 'mcp__workbench__ask_user':
+            return {}
+        if (readonly or research) and (name in ('Bash', 'PowerShell', 'Agent', 'Task') or name.startswith('mcp__')):
+            answer = await bridge.ask('approval', f'{name} 실행 허용', details=inputs,
+                explanation='프로젝트 원본과 자료 범위를 유지하는 작업인지 확인해주세요. 새 문헌 수집은 별도 요청 대상입니다.')
+            return {} if answer.get('approved') is True else deny('User did not approve this tool call.')
+        return {}
+
+    async def permission(name, inputs, context):
+        if name == 'AskUserQuestion':
+            if any(q.get('isSecret') for q in inputs.get('questions', [])):
+                return PermissionResultDeny(message='Use the existing CLI or service login; do not enter credentials into the workbench.')
+            answer = await bridge.ask('questions', '작업에 필요한 선택', questions=inputs.get('questions', []))
+            return PermissionResultAllow(updated_input={**inputs, 'answers': answer.get('values', {})})
+        if not readonly and name in ('Write', 'Edit', 'MultiEdit'):
+            candidate = Path(inputs.get('file_path', '')).resolve()
+            if candidate.is_relative_to(Path(cfg['project']).resolve()):
+                return PermissionResultAllow(updated_input=inputs)
+        answer = await bridge.ask('approval', f'{name} 권한 요청', details=inputs)
+        return PermissionResultAllow(updated_input=inputs) if answer.get('approved') is True else PermissionResultDeny(message='User declined.')
+
+    options = ClaudeAgentOptions(
+        cli_path=executable, cwd=cfg['project'], setting_sources=['user', 'project', 'local'],
+        system_prompt={'type': 'preset', 'preset': 'claude_code', 'append': rules(cfg)},
+        permission_mode='default', resume=cfg.get('session_id'),
+        mcp_servers={'workbench': create_sdk_mcp_server('workbench', tools=[ask_user])},
+        allowed_tools=['mcp__workbench__ask_user'], can_use_tool=permission,
+        hooks={'PreToolUse': [HookMatcher(hooks=[gate], timeout=86400)]},
+        include_hook_events=True, max_turns=80,
+        stderr=lambda text: emit('diagnostic', text=text),
+    )
+    final = None
+    async with ClaudeSDKClient(options=options) as client:
+        await client.query(cfg['prompt'])
+        async for message in client.receive_response():
+            if isinstance(message, SystemMessage) and message.subtype == 'init':
+                emit('session', session_id=message.data.get('session_id'), model=message.data.get('model'),
+                    tools=message.data.get('tools', []), mcp_servers=message.data.get('mcp_servers', []))
+            elif isinstance(message, AssistantMessage):
+                for block in message.content:
+                    if isinstance(block, TextBlock):
+                        emit('message', text=block.text, model=message.model)
+                    # ToolUse is already observed by PreToolUse. Thinking blocks are never emitted.
+            elif isinstance(message, UserMessage) and isinstance(message.content, list):
+                for block in message.content:
+                    if isinstance(block, ToolResultBlock):
+                        emit('tool_result', tool_id=block.tool_use_id, content=block.content, is_error=block.is_error)
+            elif isinstance(message, ResultMessage):
+                emit('session', session_id=message.session_id)
+                emit('usage', usage=message.usage)
+                if message.is_error:
+                    raise RuntimeError(message.result or message.subtype)
+                final = message.result or ''
+            elif 'hook' in type(message).__name__.lower() and dataclasses.is_dataclass(message):
+                emit('hook', event=dataclasses.asdict(message))
+    if final is None:
+        raise RuntimeError('Claude exited without a successful result message.')
+    return final
+
+
+async def codex(cfg, bridge):
+    runner, _ = installed_runner(cfg.get('runner'))
+    argv = runner.cli_prefix('codex', cli_path('codex')) + ['app-server', '--stdio']
+    proc = await asyncio.create_subprocess_exec(*argv, cwd=cfg['project'], stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, creationflags=0x08000000)
+    pending, serial = {}, 0
+    completed = asyncio.get_running_loop().create_future()
+    finals = []
+    handlers = set()
+
+    async def send(value):
+        proc.stdin.write((json.dumps(value) + '\n').encode())
+        await proc.stdin.drain()
+
+    async def call(method, params):
+        nonlocal serial
+        serial += 1
+        number = serial
+        future = asyncio.get_running_loop().create_future()
+        pending[number] = future
+        await send({'id': number, 'method': method, 'params': params})
+        try:
+            return await asyncio.wait_for(future, 180)
+        finally:
+            pending.pop(number, None)
+
+    async def handle_request(msg):
+        try:
+            await respond(msg)
+        except Exception as exc:
+            await send({'id': msg['id'], 'error': {'code': -32603, 'message': str(exc)}})
+            if not completed.done():
+                completed.set_exception(exc)
+
+    async def respond(msg):
+        method, p = msg['method'], msg.get('params', {})
+        result = None
+        if method == 'item/tool/call' and p.get('tool') == 'workbench_ask_user':
+            args = p.get('arguments', {})
+            answer = await bridge.ask('input', args.get('question', '추가 정보가 필요합니다.'), options=args.get('options', []))
+            result = {'success': True, 'contentItems': [{'type': 'inputText', 'text': answer.get('text', '')}]}
+        elif method in ('item/tool/requestUserInput', 'tool/requestUserInput'):
+            if any(q.get('isSecret') for q in p.get('questions', [])):
+                raise RuntimeError('비밀 값은 작업실에 입력하지 마세요. 기존 CLI/서비스 로그인에서 처리하세요.')
+            answer = await bridge.ask('questions', '작업에 필요한 선택', questions=p.get('questions', []))
+            result = {'answers': {q['id']: {'answers': [answer.get('values', {}).get(q['id'], '')]} for q in p.get('questions', [])}}
+        elif method == 'mcpServer/elicitation/request':
+            if p.get('mode') == 'url':
+                emit('diagnostic', text='MCP URL 인증 요청: 해당 서비스의 기존 로그인 도구에서 처리한 뒤 재개하세요.')
+                result = {'action': 'decline', 'content': None}
+            else:
+                if any(s.get('format') == 'password' or s.get('isSecret') for s in p.get('requestedSchema', {}).get('properties', {}).values()):
+                    raise RuntimeError('인증 정보 양식은 기존 CLI/서비스 로그인에서 처리하세요.')
+                answer = await bridge.ask('form', p.get('message', 'MCP 요청'), schema=p.get('requestedSchema', {}), details=p.get('_meta', {}))
+                content = answer.get('values', {})
+                if answer.get('approved') is True:
+                    import jsonschema
+                    jsonschema.validate(content, p.get('requestedSchema', {}))
+                result = {'action': 'accept' if answer.get('approved') is True else 'decline', 'content': content if answer.get('approved') is True else None}
+        elif method.endswith('/requestApproval'):
+            endpoint = re.search(r'(?:127\.0\.0\.1|localhost|\[::1\]):' + str(cfg['port']) + r'\b', json.dumps(p), re.I)
+            if endpoint or (cfg.get('readonly') and ('fileChange' in method or 'permissions' in method)):
+                result = {'permissions': {}, 'scope': 'turn'} if 'permissions' in method else {'decision': 'decline'}
+            else:
+                answer = await bridge.ask('approval', p.get('reason') or '실행 권한 요청', details=p)
+                if 'permissions' in method:
+                    result = {'permissions': p.get('permissions', {}) if answer.get('approved') is True else {}, 'scope': 'turn'}
+                else:
+                    result = {'decision': 'accept' if answer.get('approved') is True else 'decline'}
+        if result is None:
+            await send({'id': msg['id'], 'error': {'code': -32601, 'message': 'Unsupported host request; not auto-approved.'}})
+            emit('diagnostic', text='지원하지 않는 요청을 승인하지 않았습니다: ' + method)
+        else:
+            await send({'id': msg['id'], 'result': result})
+
+    async def read_stdout():
+        try:
+            while line := await proc.stdout.readline():
+                msg = json.loads(line)
+                method, params = msg.get('method'), msg.get('params', {})
+                if not method and msg.get('id') in pending:
+                    future = pending[msg['id']]
+                    if not future.done():
+                        future.set_exception(RuntimeError(str(msg['error']))) if 'error' in msg else future.set_result(msg.get('result'))
+                elif method and 'id' in msg:
+                    task = asyncio.create_task(handle_request(msg))
+                    handlers.add(task)
+                    task.add_done_callback(handlers.discard)
+                elif method == 'item/started':
+                    item = params.get('item', {})
+                    if item.get('type') not in ('reasoning', 'agentMessage', 'userMessage'):
+                        emit('tool', name=item.get('type'), item=item)
+                elif method == 'item/completed':
+                    item = params.get('item', {})
+                    if item.get('type') == 'agentMessage':
+                        finals.append((item.get('phase'), item.get('text', '')))
+                        emit('message', text=item.get('text', ''))
+                    elif item.get('type') not in ('reasoning', 'userMessage'):
+                        emit('tool_result', item=item)
+                elif method == 'thread/tokenUsage/updated':
+                    emit('usage', usage=params.get('tokenUsage'))
+                elif method and method.startswith('hook/'):
+                    emit('hook', event=params)
+                elif method == 'mcpServer/startupStatus/updated':
+                    emit('environment', event=params)
+                elif method == 'error':
+                    emit('diagnostic', text=str(params))
+                elif method == 'turn/completed' and not completed.done():
+                    completed.set_result(params.get('turn', {}))
+            if not completed.done():
+                completed.set_exception(RuntimeError('Codex app-server closed before turn completion.'))
+        except BaseException as exc:
+            if not completed.done():
+                completed.set_exception(exc)
+            for future in pending.values():
+                if not future.done():
+                    future.set_exception(exc)
+
+    async def read_stderr():
+        while line := await proc.stderr.readline():
+            emit('diagnostic', text=line.decode('utf-8', errors='replace'))
+
+    reader, errors = asyncio.create_task(read_stdout()), asyncio.create_task(read_stderr())
+    try:
+        await call('initialize', {'clientInfo': {'name': 'claudex_workbench', 'version': '0.1.0'}, 'capabilities': {'experimentalApi': True}})
+        await send({'method': 'initialized', 'params': {}})
+        overrides = {}
+        if cfg['kind'] != 'code':
+            effective = (await call('config/read', {'includeLayers': False, 'cwd': cfg['project']})).get('config', {})
+            overrides['web_search'] = 'disabled'
+            for group in ('mcp_servers', 'apps'):
+                for name, settings in effective.get(group, {}).items():
+                    if isinstance(settings, dict):
+                        overrides[f'{group}.{name}.default_tools_approval_mode'] = 'prompt'
+                        for tool_name in settings.get('tools', {}):
+                            overrides[f'{group}.{name}.tools.{tool_name}.approval_mode'] = 'prompt'
+            overrides['apps._default.default_tools_approval_mode'] = 'prompt'
+        params = {'cwd': cfg['project'], 'sandbox': 'read-only' if cfg.get('readonly') else 'workspace-write',
+            'approvalPolicy': 'on-request', 'approvalsReviewer': 'user', 'config': overrides}
+        if cfg.get('session_id'):
+            params['threadId'] = cfg['session_id']
+            started = await call('thread/resume', params)
+        else:
+            params['developerInstructions'] = rules(cfg)
+            params['dynamicTools'] = [{'type': 'function', 'name': 'workbench_ask_user', 'description': 'Ask the application user for a consequential decision or missing material.',
+                'inputSchema': {'type': 'object', 'properties': {'question': {'type': 'string'}, 'options': {'type': 'array', 'items': {'type': 'string'}}}, 'required': ['question'], 'additionalProperties': False}}]
+            started = await call('thread/start', params)
+        thread_id = started['thread']['id']
+        emit('session', session_id=thread_id, model=started.get('model'), sandbox=started.get('sandbox'))
+        await call('turn/start', {'threadId': thread_id, 'input': [{'type': 'text', 'text': rules(cfg) + '\n\n' + cfg['prompt']}], 'approvalPolicy': 'on-request', 'approvalsReviewer': 'user'})
+        turn = await completed
+        if turn.get('status') != 'completed':
+            raise RuntimeError(str(turn.get('error') or turn.get('status')))
+        return final_answer(finals)
+    finally:
+        for task in handlers:
+            task.cancel()
+        reader.cancel()
+        errors.cancel()
+        if proc.returncode is None:
+            proc.terminate()
+            await proc.wait()
+
+
+async def review(cfg):
+    runner, path = installed_runner(cfg.get('runner'))
+    mode = cfg.get('review_mode', 'review')
+    argv = [sys.executable, str(path), mode, '--host', cfg['lead'], '--repo', cfg['project'],
+        '--plan', cfg['packet'], '--cli', cli_path(cfg['provider']), '--artifacts', cfg['review_dir']]
+    if mode == 'inspect':
+        argv += ['--builder', cfg['lead'], '--base', cfg['base']]
+    if not cli_path(cfg['provider']):
+        raise RuntimeError('검사자 CLI를 찾지 못했습니다: ' + cfg['provider'])
+    argv += ['--timeout', '1700']
+    emit('diagnostic', text='독립 검사자를 시작합니다. 검사 중에는 결과가 도착할 때까지 별도 활동 출력이 없을 수 있습니다.')
+    proc = await asyncio.create_subprocess_exec(*argv, stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, creationflags=0x08000000)
+    out, err = await asyncio.wait_for(proc.communicate(), 1770)
+    results = list(Path(cfg['review_dir']).glob('claudex-*/result.json'))
+    if proc.returncode or len(results) != 1:
+        raise RuntimeError(redact((err or out).decode('utf-8', errors='replace')) or 'Review worker failed.')
+    result = json.loads(results[0].read_text(encoding='utf-8'))
+    if result.get('status') != 'completed':
+        raise RuntimeError(str(result.get('error') or 'Review did not complete.'))
+    verdict = runner.validate_review(result['response'])
+    emit('review', review=verdict, observed_models=result.get('observed_models', []), usage=result.get('usage'))
+    return json.dumps(verdict, ensure_ascii=False)
+
+
+async def main(cfg):
+    # Credentials for billed API clients are not forwarded; existing CLI subscription login is used.
+    for key in ('ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'CLAUDECODE'):
+        os.environ.pop(key, None)
+    bridge = Bridge()
+    listener = asyncio.create_task(bridge.listen())
+    try:
+        if cfg['mode'] == 'review':
+            result = await review(cfg)
+        else:
+            result = await (claude(cfg, bridge) if cfg['provider'] == 'claude' else codex(cfg, bridge))
+        emit('result', text=result)
+    except BaseException as exc:
+        emit('failure', error=str(exc) or type(exc).__name__)
+        raise
+    finally:
+        listener.cancel()
+        # Exit the gated worker without waiting for a blocked stdin thread; parent empties its Job Object.
+
+
+if __name__ == '__main__':
+    config = json.loads(sys.stdin.readline())
+    if config.get('expected_pid', os.getpid()) != os.getpid():
+        emit('failure', error='Worker interpreter differs from the contained process; execution refused.')
+        raise SystemExit(1)
+    loop = asyncio.new_event_loop()
+    try:
+        loop.run_until_complete(main(config))
+    except BaseException:
+        sys.stdout.flush()
+        os._exit(1)
+    sys.stdout.flush()
+    os._exit(0)
