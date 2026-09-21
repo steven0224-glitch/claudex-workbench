@@ -7,6 +7,7 @@
 !/VERIFICATION.md
 !/app.py
 !/providers.py
+!/preflight.py
 !/processes.py
 !/requirements.txt
 !/start.ps1
@@ -20,6 +21,7 @@
 !/tests/test_app.py
 !/tests/test_regressions.py
 !/tests/test_process_failures.py
+!/tests/test_preflight_recovery.py
 !/docs/
 /docs/*
 !/docs/transport-notes.md

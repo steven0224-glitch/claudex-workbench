@@ -149,6 +149,7 @@ def review_fingerprint(source, report):
 
 
 def record_findings(job, verdict):
+    # Only verdicts against unchanged evidence participate in repeat detection.
     signature = json.dumps(verdict.get('findings', []), ensure_ascii=False, sort_keys=True)
     job['review_stalled'] = verdict['verdict'] == 'REVISE' and bool(verdict.get('findings')) and signature == job.get('last_findings')
     job['last_findings'] = signature if verdict['verdict'] == 'REVISE' else None
@@ -313,10 +314,14 @@ class Manager:
         if not isinstance(values.get('project'), str) or type(values.get('allow_edit', False)) is not bool:
             raise ValueError('프로젝트 경로와 원본 편집 설정을 확인하세요.')
         project, domain = project_domain(values['project'])
+        required = values.get('required_files', [])
+        if (not isinstance(required, list) or len(required) > 100 or
+                any(not isinstance(p, str) or not p or len(p) > 4096 or '\x00' in p or not Path(p).is_absolute() for p in required)):
+            raise ValueError('검토 필수 파일은 절대 경로로 최대 100개까지 입력하세요.')
         kind, lead, review = route(kind, request, lead, review)
         now = time.time()
         job = {'id': uuid.uuid4().hex, 'request': request.strip(), 'title': request.strip().splitlines()[0][:70],
-            'project': project, 'domain': domain, 'kind': kind, 'lead': lead, 'review': review,
+            'project': project, 'domain': domain, 'kind': kind, 'lead': lead, 'review': review, 'required_files': list(dict.fromkeys(required)),
             'allow_edit': kind == 'code' or values.get('allow_edit', False), 'status': 'queued', 'phase': 'queued',
             'created': now, 'updated': now, 'session_id': None, 'plan': '', 'result': '', 'error': None,
             'plan_approved': False, 'work_done': False, 'resuming': False}
@@ -502,7 +507,7 @@ class Manager:
         artifact_dir = folder / 'artifacts'
         changed = delta(before, after)
         packet = folder / (name + '-packet.md')
-        manifest = {'baseline': before, 'current': after, 'observed_interval_changes': changed,
+        manifest = {'baseline': before, 'current': after, 'observed_interval_changes': changed, 'required_files': job.get('required_files', []),
             'attribution': 'Interval changes are not proof of app authorship. Existing dirty edits and external changes may coexist.'}
         proof_events = self.store.events(job=job['id'], limit=100, kinds=('tool_result', 'diagnostic'))
         full_manifest = folder / (name + '-manifest.json')
@@ -525,11 +530,17 @@ class Manager:
             + '\n\n## Interval manifest excerpt\n' + excerpt(json.dumps(brief, ensure_ascii=False), 28000) \
             + '\n\n## Latest observed output excerpt\n' + excerpt(json.dumps(proof_events[-10:], ensure_ascii=False), 28000)
         packet.write_text(excerpt(body, 180000), encoding='utf-8')
+        required = [str(p) for p in (packet, full_manifest, full_proof, full_plan)]
+        required += [str(p) for p in artifact_dir.iterdir() if p.is_file()]
+        required += [str(Path(job['domain']) / p) for p in after['files']]
+        required += job.get('required_files', [])
         reviewer = 'claude' if job['lead'] == 'codex' else 'codex'
         review_mode = 'inspect' if name == 'final' and job['kind'] == 'code' and job.get('base') else 'review'
         result = self.stage(job, name + '_review', provider=reviewer, lead=job['lead'], packet=str(packet),
-            review_mode=review_mode, base=job.get('base'), review_dir=str(folder / ('review-' + uuid.uuid4().hex)))
+            review_mode=review_mode, base=job.get('base'), review_dir=str(folder / ('review-' + uuid.uuid4().hex)), preflight_files=required)
         value = json.loads(result)
+        if value.get('preflight_failed'):
+            raise ReviewBlocked(value['preflight_failed'])
         (artifact_dir / (name + '-review.json')).write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding='utf-8')
         return value
 
@@ -570,6 +581,24 @@ class Manager:
             if job.get('resuming') and job['kind'] != 'code' and not job['allow_edit']:
                 self.observe(job, before, current, artifacts)
             pending = job.get('pending_final_review')
+            if job.get('resuming') and job.get('work_done'):
+                try:
+                    report = (artifacts / 'result.md').read_bytes().decode('utf-8')
+                except (OSError, UnicodeDecodeError) as exc:
+                    # Persist invalidation before attempting a repair that may also fail.
+                    if pending and pending['verdict']['verdict'] == 'REVISE':
+                        job['final_feedback'] = json.dumps(pending['verdict'], ensure_ascii=False)
+                    job.update(pending_final_review=None, review_invalidated=True)
+                    pending = None
+                    self.store.save(job)
+                    self.store.event(jid, {'kind': 'message', 'actor': 'host', 'text': f'결과 파일을 읽지 못해 이전 판정을 무효화했습니다. 저장된 결과를 복원하고 새 검토가 필요합니다: {exc}'})
+                    if isinstance(exc, UnicodeDecodeError):
+                        (artifacts / 'result.md').replace(artifacts / ('result-unreadable-' + uuid.uuid4().hex + '.bin'))
+                    if isinstance(job.get('result'), str):
+                        (artifacts / 'result.md').write_bytes(job['result'].encode('utf-8'))
+                    else:
+                        job['work_done'] = False
+                    self.store.save(job)
             if pending:
                 report = (artifacts / 'result.md').read_bytes().decode('utf-8')
                 matches = review_fingerprint(current, report) == pending['fingerprint']
@@ -584,7 +613,7 @@ class Manager:
                 if matches:
                     record_findings(job, verdict)
                     if job['review_stalled']:
-                        self.update(job, status='blocked', error='동일한 지적이 반복되어 자동 수정을 멈췄습니다. ' + verdict['summary'])
+                        self.update(job, status='blocked', extension_pending=False, error='동일한 지적이 반복되어 자동 수정을 멈췄습니다. ' + verdict['summary'])
                         return
                 self.store.save(job)
             if job.get('extension_pending'):

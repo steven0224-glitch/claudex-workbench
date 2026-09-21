@@ -60,3 +60,7 @@ Recovery checks now include the repeated-findings stop on a persisted verdict an
 Mixed CRLF, LF and lone-CR report content is preserved byte-for-byte through write, saved verdict and recovery; the recovery regression exercises all three.
 
 Extension requests are queued first. The existing run-time baseline check executes outside the scheduler lock before the pending two-review increment is saved. Detected read-only baseline changes cancel that increment and suppress another extension; capped nonextendable states no longer suggest an unavailable button. The new continuation tests check the pending and confirmed budgets separately.
+
+## Evidence preflight and recovery follow-up
+
+Offline suite: 53 checks passed. Added regressions cover clearing a queued extension on repeated findings, invalidating and restoring deleted/non-UTF-8 reports without resetting counters, excluding invalidated verdicts from repeat detection, required-path validation, and blocking inaccessible files before model invocation or review-count consumption. JavaScript syntax and diff checks passed. Installed Codex 0.155.0 runtime checks accepted `codex -p claudex-review sandbox` without a platform subcommand: supplied files were readable, and a deliberately absent synthetic file blocked review before the model runner started. The preflight now reads only the first 4 KiB per file; full content integrity is outside this gate. Claude preflight establishes OS readability only. Original research results and raw runtime records are not part of this repository.

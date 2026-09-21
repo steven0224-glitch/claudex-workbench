@@ -372,8 +372,54 @@ async def codex(cfg, bridge):
             await proc.wait()
 
 
+async def review_preflight(cfg, runner):
+    folder = Path(cfg['review_dir'])
+    folder.mkdir(parents=True, exist_ok=True)
+    paths = cfg.get('preflight_files', [cfg['packet']])
+    manifest = folder / 'required-files.json'
+    manifest.write_text(json.dumps(paths, ensure_ascii=False), encoding='utf-8')
+    argv = [sys.executable, '-X', 'utf8', str(Path(__file__).with_name('preflight.py')), str(manifest)]
+    context = 'worker OS identity (Claude tool-level permissions remain untested)'
+    if cfg['provider'] == 'codex':
+        home = Path(os.environ.get('CODEX_HOME', Path.home() / '.codex'))
+        profile = ['-p', 'claudex-review'] if (home / 'claudex-review.config.toml').is_file() else []
+        argv = runner.cli_prefix('codex', cli_path('codex')) + profile + ['sandbox', '-c', 'sandbox_mode="read-only"', '-c', 'approval_policy="never"', '--'] + argv
+        context = 'Codex read-only sandbox, project cwd' + (', review profile' if profile else '')
+    emit('diagnostic', text=f'검토 전 필수 파일 {len(paths)}개 접근 확인: {context}')
+    proc = None
+    try:
+        proc = await asyncio.create_subprocess_exec(*argv, cwd=cfg['project'], stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, creationflags=0x08000000)
+        out, err = await asyncio.wait_for(proc.communicate(), 120)
+        if proc.returncode:
+            raise RuntimeError((err or out).decode('utf-8', errors='replace')[-4000:])
+        results = json.loads(out.decode('utf-8'))
+        if not isinstance(results, list) or [r['path'] for r in results] != list(dict.fromkeys(paths)):
+            raise ValueError('접근 확인 결과가 요청 파일 목록과 다릅니다.')
+    except TimeoutError:
+        results = [{'path': '(preflight process)', 'error': '파일 접근 확인이 120초를 초과했습니다. 연결된 드라이브와 파일 동기화 상태를 확인하거나 작업 폴더를 줄이세요.'}]
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
+        results = [{'path': '(preflight process)', 'error': str(exc) or type(exc).__name__}]
+    finally:
+        if proc is not None and proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+    (folder / 'preflight.json').write_text(json.dumps({'context': context, 'files': results}, ensure_ascii=False, indent=2), encoding='utf-8')
+    failures = [r for r in results if r.get('error')]
+    if failures:
+        message = '필수 파일 접근 확인 실패. 모델 검토는 실행하지 않았습니다.\n' + '\n'.join(r['path'] + ': ' + r['error'] for r in failures)
+        emit('message', text=message)
+        return message
+    return None
+
+
 async def review(cfg):
     runner, path = installed_runner(cfg.get('runner'))
+    if not cli_path(cfg['provider']):
+        raise RuntimeError('검사자 CLI를 찾지 못했습니다: ' + cfg['provider'])
+    failure = await review_preflight(cfg, runner)
+    if failure:
+        return json.dumps({'preflight_failed': failure}, ensure_ascii=False)
     mode = cfg.get('review_mode', 'review')
     argv = [sys.executable, str(path), mode, '--host', cfg['lead'], '--repo', cfg['project'],
         '--plan', cfg['packet'], '--cli', cli_path(cfg['provider']), '--artifacts', cfg['review_dir']]
