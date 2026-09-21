@@ -1,5 +1,6 @@
 """Regression checks; subprocess reviewers here are explicitly offline stubs."""
 from contextlib import redirect_stderr
+import asyncio
 from html.parser import HTMLParser
 import io
 import json
@@ -89,6 +90,64 @@ class RegressionTests(unittest.TestCase):
         self.assertEqual(final_answer([('commentary','Working'),('final_answer','Done')]),'Done')
         self.assertEqual(final_answer([(None,'Legacy progress'),(None,'Legacy result')]),'Legacy result')
         with self.assertRaises(RuntimeError): final_answer([('commentary','Working')])
+
+    def test_readonly_source_change_blocks_review_and_resume(self):
+        source = self.project / 'source.md'
+        source.write_text('original', encoding='utf-8')
+        j = self.create()
+        def work(*_args, **_kwargs):
+            source.write_text('changed during run', encoding='utf-8')
+            return 'OFFLINE REPORT'
+        self.manager.stage = work
+        self.manager.inspect = lambda *_args: self.fail('Changed read-only sources must stop before review.')
+        self.manager.run(j)
+        self.assertEqual(j['status'], 'blocked')
+        changes = self.manager.data / 'runs' / j['id'] / 'artifacts/changes.json'
+        self.assertEqual(json.loads(changes.read_text())['observed_interval_changes'], ['source.md'])
+        self.assertEqual(source.read_text(), 'changed during run')
+        # Resuming must not spend more provider calls on the changed source set.
+        j['work_done'] = False
+        self.manager.stage = lambda *_args, **_kwargs: self.fail('Resume must stop before calling the lead.')
+        self.manager.resume(j['id'])
+        self.manager.run(j)
+        self.assertEqual(j['status'], 'blocked')
+
+    def test_explicit_research_edit_still_reaches_review(self):
+        j = self.create(allow_edit=True)
+        def work(*_args, **_kwargs):
+            (self.project / 'source.md').write_text('authorized change', encoding='utf-8')
+            return 'OFFLINE REPORT'
+        self.manager.stage = work
+        self.manager.inspect = lambda *_args: {'verdict':'APPROVED','summary':'Offline stub','findings':[]}
+        self.manager.run(j)
+        self.assertEqual(j['status'], 'completed')
+
+    def test_claude_api_errors_keep_reason_without_retry(self):
+        from claude_agent_sdk import ResultMessage
+        from providers import claude
+        for status, reason, result in ((429, 'usage limit reached', None),
+                (429, 'usage limit reached', 'request failed'), (500, 'service unavailable', None)):
+            with self.subTest(status=status, result=result):
+                message = ResultMessage(subtype='success', duration_ms=1, duration_api_ms=1,
+                    is_error=True, num_turns=1, session_id='offline', result=result, errors=[reason], api_error_status=status)
+                class Client:
+                    calls = 0
+                    async def __aenter__(self): return self
+                    async def __aexit__(self, *_args): pass
+                    async def query(self, _prompt): self.calls += 1
+                    async def receive_response(self): yield message
+                client = Client()
+                cfg = {'kind':'research','readonly':True,'project':str(self.project),
+                    'artifact_dir':str(self.root / 'artifacts'),'port':8769,'prompt':'offline only'}
+                with patch('providers.cli_path', return_value='offline-claude.exe'), \
+                     patch('providers.emit'), patch('claude_agent_sdk.ClaudeSDKClient', return_value=client):
+                    with self.assertRaises(RuntimeError) as error:
+                        asyncio.run(claude(cfg, None))
+                self.assertIn(str(status), str(error.exception))
+                self.assertIn(reason, str(error.exception))
+                if result:
+                    self.assertIn(result, str(error.exception))
+                self.assertEqual(client.calls, 1)
 
     def test_two_clients_question_stream_reconnect_and_no_token_log(self):
         server=ThreadingHTTPServer(('127.0.0.1',0),Handler); server.daemon_threads=True

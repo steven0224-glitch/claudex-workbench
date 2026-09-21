@@ -1,5 +1,11 @@
 # Verification record — 2026-09-21
 
+## Pre-use corrections while Claude is unavailable
+
+The host now blocks read-only research delivery when covered source files change, including a pre-provider check on resume. The interval manifest remains available; no source rollback is performed and outside edits are not attributed to the app. Explicitly permitted research edits still proceed to review. Claude SDK error results now retain `errors` and HTTP status, with recovery guidance for HTTP 429 instead of the misleading `success` subtype alone.
+
+`.venv/Scripts/python.exe -m unittest discover -s tests -v`: **30 tests passed in 17.915 seconds** on the final patch. Added offline checks cover source-change blocking and resume, explicitly permitted edits, and SDK HTTP 429/500 errors without retry. A scoped Codex inspection found that a nonempty `result` hid `errors`; the final patch combines both and covers that case. Existing ResourceWarnings about test handles remain. No live provider call or new Claude independent review was made for these changes.
+
 ## Offline checks
 
 - `.venv/Scripts/python.exe -m unittest discover -s tests -v`: 27 behavioral checks passed (12.356 seconds). Includes project-domain locking, waiting/answer behavior, stale questions on restart, REVISE and high-impact completion gates, local HTTP authentication/origin, artifact escape/hardlink, and detached descendant cleanup on Windows.

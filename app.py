@@ -495,6 +495,8 @@ class Manager:
         (artifacts / 'changes.json').write_text(json.dumps({'observed_interval_changes': paths,
             'limitations': before['limitations'] + after['limitations'],
             'attribution': 'Observed changes during the interval; not proof of exclusive app authorship.'}, ensure_ascii=False, indent=2), encoding='utf-8')
+        if paths and job['kind'] != 'code' and not job['allow_edit']:
+            raise ReviewBlocked('원본 편집이 꺼진 작업에서 자료 변경이 발견됐습니다. 앱 밖의 변경일 수도 있습니다. changes.json을 확인하세요. 자동 복구하지 않으며, 변경을 유지하려면 현재 자료로 새 작업을 시작하세요.')
         job['review'] = observed_level(paths, job['review'])
         if job['review'] == 'full' and not job['plan_approved']:
             job['remediation_required'] = True
@@ -520,6 +522,8 @@ class Manager:
             else:
                 baseline_path.write_text(json.dumps(current, ensure_ascii=False), encoding='utf-8')
             before = json.loads(baseline_path.read_text(encoding='utf-8'))
+            if job.get('resuming') and job['kind'] != 'code' and not job['allow_edit']:
+                self.observe(job, before, current, artifacts)
             head = git(job['domain'], 'rev-parse', 'HEAD', required=False)
             if not job.get('base'):
                 job['base'] = head.decode().strip() if head else None

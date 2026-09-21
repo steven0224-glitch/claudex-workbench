@@ -194,7 +194,12 @@ async def claude(cfg, bridge):
                 emit('session', session_id=message.session_id)
                 emit('usage', usage=message.usage)
                 if message.is_error:
-                    raise RuntimeError(message.result or message.subtype)
+                    detail = '; '.join(part for part in [message.result, *(message.errors or [])] if part) or message.subtype
+                    if message.api_error_status == 429:
+                        detail = 'Claude 요청이 한도 제한(HTTP 429)으로 거절됐습니다. 한도 복구 후 이어서 실행하세요. ' + detail
+                    elif message.api_error_status:
+                        detail = f'Claude API 오류 (HTTP {message.api_error_status}): ' + detail
+                    raise RuntimeError(detail)
                 final = message.result or ''
             elif 'hook' in type(message).__name__.lower() and dataclasses.is_dataclass(message):
                 emit('hook', event=dataclasses.asdict(message))
