@@ -142,6 +142,18 @@ def delta(before, after):
     return [name for name in sorted(a.keys() | b.keys()) if a.get(name, {}).get('sha256') != b.get(name, {}).get('sha256')]
 
 
+def review_fingerprint(source, report):
+    value = {'files': {name: item['sha256'] for name, item in source['files'].items()},
+        'limitations': sorted(source['limitations']), 'report': report}
+    return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True).encode('utf-8')).hexdigest()
+
+
+def record_findings(job, verdict):
+    signature = json.dumps(verdict.get('findings', []), ensure_ascii=False, sort_keys=True)
+    job['review_stalled'] = verdict['verdict'] == 'REVISE' and bool(verdict.get('findings')) and signature == job.get('last_findings')
+    job['last_findings'] = signature if verdict['verdict'] == 'REVISE' else None
+
+
 def excerpt(text, max_bytes):
     encoded = text.encode('utf-8')
     if len(encoded) <= max_bytes:
@@ -333,11 +345,32 @@ class Manager:
             except TimeoutError:
                 self.store.event(jid, {'kind': 'diagnostic', 'text': '중단 요청을 기록했습니다. 프로세스 정리가 끝날 때까지 프로젝트 잠금을 유지합니다.'})
 
-    def resume(self, jid):
+    def extension_review(self, job):
+        limit = job.get('final_review_limit', 2)
+        if job['status'] not in ('interrupted', 'failed', 'blocked') or job['id'] in self.domains or job.get('review_stalled') or job.get('baseline_changed') or job.get('extension_pending') or job.get('final_review_count', 0) < limit or limit >= 6:
+            return None
+        try:
+            verdict = json.loads((self.data / 'runs' / job['id'] / 'artifacts/final-review.json').read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            return None
+        return verdict if verdict.get('verdict') == 'REVISE' or job.get('review_invalidated') else None
+
+    def resume(self, jid, extend_review=False):
         with self.cv:
             job = self.jobs[jid]
             if job['status'] not in ('interrupted', 'failed', 'blocked') or jid in self.domains:
                 raise ValueError('아직 중단 처리가 끝나지 않았거나 이어서 실행할 수 없는 상태입니다.')
+            if job.get('review_stalled'):
+                raise ValueError('동일 지적이 반복됐습니다. 원인과 작업 범위를 다시 정해야 합니다.')
+            limit = job.get('final_review_limit', 2)
+            if extend_review:
+                verdict = self.extension_review(job)
+                if verdict is None:
+                    raise ValueError('추가 검토 전에 막힌 원인과 작업 범위를 다시 정해야 합니다.')
+                job['final_feedback'] = json.dumps(verdict, ensure_ascii=False) if verdict.get('verdict') == 'REVISE' else None
+                job['extension_pending'] = True
+            elif job.get('final_review_count', 0) >= limit and not job.get('extension_pending') and (job.get('pending_final_review') or {}).get('verdict', {}).get('verdict') != 'APPROVED':
+                raise ValueError('검토 한도에 도달했습니다. 추가 검토를 선택하세요.' if self.extension_review(job) is not None else '검토 한도에 도달했습니다. 막힌 원인과 범위를 확인하고 새 작업을 시작하세요.')
             self.cancelled.discard(jid)
             self.update(job, status='queued', error=None, resuming=True)
         self.launch(job)
@@ -400,16 +433,19 @@ class Manager:
         if sys.prefix != sys.base_prefix:
             env['PYTHONPATH'] = str(Path(sys.prefix) / 'Lib/site-packages') + os.pathsep + env.get('PYTHONPATH', '')
         containment = Job()
-        stderr = (folder / f'{phase}-{uuid.uuid4().hex[:8]}.stderr.log').open('w', encoding='utf-8')
-        proc = subprocess.Popen([getattr(sys, '_base_executable', sys.executable), '-X', 'utf8', '-u', str(ROOT / 'providers.py')],
-            cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr,
-            text=True, encoding='utf-8', env=env, creationflags=0x08000000)
-        result, failure, cleaned = None, None, False
+        stderr, proc = None, None
+        result, failure, cleaned, assigned = None, None, False, False
         try:
-            containment.assign(proc.pid)
-            cfg['expected_pid'] = proc.pid
+            stderr = (folder / f'{phase}-{uuid.uuid4().hex[:8]}.stderr.log').open('w', encoding='utf-8')
+            proc = subprocess.Popen([getattr(sys, '_base_executable', sys.executable), '-X', 'utf8', '-u', str(ROOT / 'providers.py')],
+                cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr,
+                text=True, encoding='utf-8', env=env, creationflags=0x08000000)
             with self.cv:
                 self.workers[jid] = {'job': containment, 'process': proc, 'started': time.monotonic(), 'last_output': time.monotonic(), 'seen_output': False}
+            containment.assign(proc.pid)
+            assigned = True
+            self.interrupted(jid)
+            cfg['expected_pid'] = proc.pid
             proc.stdin.write(json.dumps(cfg, ensure_ascii=False) + '\n')
             proc.stdin.flush()
             for line in proc.stdout:
@@ -442,13 +478,20 @@ class Manager:
             return result
         finally:
             try:
-                containment.terminate()
+                if proc is not None:
+                    if assigned:
+                        containment.terminate()
+                    elif proc.poll() is None:
+                        proc.kill()
+                    proc.wait(timeout=10)
                 cleaned = True
-                proc.wait(timeout=10)
             finally:
-                stderr.close()
-                proc.stdin.close()
-                proc.stdout.close()
+                for stream in (stderr, proc.stdin if proc else None, proc.stdout if proc else None):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass  # A dead pipe must not mask the failure or retain a cleaned worker.
                 if cleaned:
                     containment.close()
                     with self.cv:
@@ -496,6 +539,8 @@ class Manager:
             'limitations': before['limitations'] + after['limitations'],
             'attribution': 'Observed changes during the interval; not proof of exclusive app authorship.'}, ensure_ascii=False, indent=2), encoding='utf-8')
         if paths and job['kind'] != 'code' and not job['allow_edit']:
+            job.update(baseline_changed=True, extension_pending=False)
+            self.store.save(job)
             raise ReviewBlocked('원본 편집이 꺼진 작업에서 자료 변경이 발견됐습니다. 앱 밖의 변경일 수도 있습니다. changes.json을 확인하세요. 자동 복구하지 않으며, 변경을 유지하려면 현재 자료로 새 작업을 시작하세요.')
         job['review'] = observed_level(paths, job['review'])
         if job['review'] == 'full' and not job['plan_approved']:
@@ -524,6 +569,28 @@ class Manager:
             before = json.loads(baseline_path.read_text(encoding='utf-8'))
             if job.get('resuming') and job['kind'] != 'code' and not job['allow_edit']:
                 self.observe(job, before, current, artifacts)
+            pending = job.get('pending_final_review')
+            if pending:
+                report = (artifacts / 'result.md').read_bytes().decode('utf-8')
+                matches = review_fingerprint(current, report) == pending['fingerprint']
+                verdict = pending['verdict']
+                if matches and verdict['verdict'] == 'APPROVED':
+                    self.update(job, status='completed', phase='done', error=None, pending_final_review=None)
+                    return
+                job['result'] = report
+                job['review_invalidated'] = not matches
+                job['final_feedback'] = json.dumps(verdict, ensure_ascii=False) if verdict['verdict'] == 'REVISE' else None
+                job['pending_final_review'] = None
+                if matches:
+                    record_findings(job, verdict)
+                    if job['review_stalled']:
+                        self.update(job, status='blocked', error='동일한 지적이 반복되어 자동 수정을 멈췄습니다. ' + verdict['summary'])
+                        return
+                self.store.save(job)
+            if job.get('extension_pending'):
+                job.update(final_review_limit=min(job.get('final_review_limit', 2) + 2, 6), extension_pending=False)
+                self.store.save(job)
+                self.store.event(jid, {'kind': 'message', 'actor': 'host', 'text': f"재개 상태를 확인하고 추가 검토를 적용했습니다. 누적 {job.get('final_review_count', 0)}회, 새 한도 {job['final_review_limit']}회."})
             head = git(job['domain'], 'rev-parse', 'HEAD', required=False)
             if not job.get('base'):
                 job['base'] = head.decode().strip() if head else None
@@ -558,37 +625,45 @@ class Manager:
                 if job.get('resuming'):
                     prompt += '\n이 작업을 이어서 진행합니다. 이미 실행된 변경과 결과를 먼저 확인하고 완료된 변경을 무작정 반복하지 마세요.'
                 job['result'] = self.stage(job, 'work', prompt)
-                (artifacts / 'result.md').write_text(job['result'], encoding='utf-8')
+                (artifacts / 'result.md').write_bytes(job['result'].encode('utf-8'))
                 job['work_done'] = True
                 self.store.save(job)
             after = snapshot(job['domain'], folder / 'final-copies')
             self.observe(job, before, after, artifacts)
             if job['review'] != 'none':
-                if job.get('final_review_count', 0) >= 2:
-                    raise ReviewBlocked('최종 검토 2회 한도에 도달했습니다. 결과와 남은 지적을 확인하고 별도 후속 작업으로 범위를 정하세요.')
-                while job.get('final_review_count', 0) < 2:
+                limit = job.get('final_review_limit', 2)
+                if job.get('final_review_count', 0) >= limit:
+                    raise ReviewBlocked('최종 검토 한도에 도달했습니다. 결과와 남은 지적을 확인하세요.')
+                while job.get('final_review_count', 0) < limit:
                     if job.get('final_feedback'):
                         job['result'] = self.stage(job, 'work', '최종 검토의 지적별 수용/기각과 근거를 판단하고 짧은 진행 메시지에 기록하세요. 타당한 지적을 고치고 관련 검증을 수행하세요. 자료가 부족하면 질문하세요. 최종 응답은 원래 요청한 형식의 산출물만 포함하세요. 지적 처분이나 작업 보고를 최종 산출물에 덧붙이지 마세요.\n' + job['final_feedback'])
-                        (artifacts / 'result.md').write_text(job['result'], encoding='utf-8')
+                        (artifacts / 'result.md').write_bytes(job['result'].encode('utf-8'))
                         after = snapshot(job['domain'], folder / 'final-copies')
                         self.observe(job, before, after, artifacts)
                         job['final_feedback'] = None
                         self.store.save(job)
                     verdict = self.inspect(job, job['plan'] or job['request'], before, after, 'final')
                     job['final_review_count'] = job.get('final_review_count', 0) + 1
+                    job['review_invalidated'] = False
+                    job['pending_final_review'] = {'verdict': verdict, 'fingerprint': review_fingerprint(after, job['result'])}
                     self.store.save(job)
                     fresh = snapshot(job['domain'], folder / 'review-copies')
                     if delta(after, fresh):
-                        self.update(job, status='blocked', error='검토 중 프로젝트 파일이 변경됐습니다. 현재 검토를 승인으로 적용할 수 없습니다.')
+                        self.update(job, status='blocked', pending_final_review=None, review_invalidated=True,
+                            final_feedback=json.dumps(verdict, ensure_ascii=False) if verdict['verdict'] == 'REVISE' else None,
+                            error='검토 중 프로젝트 파일이 변경됐습니다. 현재 검토를 승인으로 적용할 수 없습니다. 재개하면 현재 상태를 다시 검토합니다.')
                         return
                     if verdict['verdict'] == 'APPROVED':
                         break
-                    if verdict['verdict'] == 'BLOCKED' or job['final_review_count'] == 2:
-                        self.update(job, status='blocked', error=verdict['summary'])
-                        return
-                    job['final_feedback'] = json.dumps(verdict, ensure_ascii=False)
+                    job['final_feedback'] = json.dumps(verdict, ensure_ascii=False) if verdict['verdict'] == 'REVISE' else None
+                    record_findings(job, verdict)
+                    job['pending_final_review'] = None
                     self.store.save(job)
-            self.update(job, status='completed', phase='done', error=None)
+                    if verdict['verdict'] == 'BLOCKED' or job['final_review_count'] >= limit or job['review_stalled']:
+                        reason = '동일한 지적이 반복되어 자동 수정을 멈췄습니다. ' if job['review_stalled'] else ''
+                        self.update(job, status='blocked', error=reason + verdict['summary'])
+                        return
+            self.update(job, status='completed', phase='done', error=None, pending_final_review=None, review_invalidated=False)
         except Stopped:
             self.update(job, status='interrupted', error=job.get('stop_reason') or '앱 종료로 중단했습니다. 기존 변경은 되돌리지 않았습니다.')
         except ReviewBlocked as exc:
@@ -608,7 +683,7 @@ class Manager:
     def check_timeouts(self, now):
         with self.cv:
             overdue = [(jid, worker['seen_output']) for jid, worker in self.workers.items()
-                if self.jobs[jid]['status'] not in ('waiting', 'stopping')
+                if self.jobs[jid]['status'] not in TERMINAL | {'waiting', 'stopping'}
                 and now - worker['last_output'] > (1800 if worker['seen_output'] else 300)]
         for jid, initialized in overdue:
             reason = '30분간 작업자 출력이 없어 중단했습니다.' if initialized else '5분 안에 작업자가 시작 출력을 보내지 않아 중단했습니다.'
@@ -681,7 +756,7 @@ class Handler(BaseHTTPRequestHandler):
                 jid = path.rsplit('/', 1)[-1]
                 job = self.manager.jobs[jid]
                 directory = self.manager.data / 'runs' / jid / 'artifacts'
-                self.reply({'job': dict(job), 'events': self.manager.store.events(job=jid, limit=10000),
+                self.reply({'job': dict(job), 'extend_available': self.manager.extension_review(job) is not None, 'events': self.manager.store.events(job=jid, limit=10000),
                     'questions': self.manager.store.questions(jid), 'artifacts': [p.name for p in directory.iterdir() if p.is_file()] if directory.exists() else []})
             elif path.startswith('/api/artifacts/'):
                 bits = path.split('/', 4)
@@ -742,7 +817,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.manager.limit = limit
                     self.manager.cv.notify_all()
                 self.reply({'limit': limit})
-            elif re.fullmatch(r'/api/jobs/[a-f0-9]{32}/(stop|resume|answer)', path):
+            elif re.fullmatch(r'/api/jobs/[a-f0-9]{32}/(stop|resume|extend-review|answer)', path):
                 _, _, _, jid, action = path.split('/')
                 if jid not in self.manager.jobs:
                     raise KeyError('없는 작업입니다.')
@@ -750,6 +825,8 @@ class Handler(BaseHTTPRequestHandler):
                     self.manager.stop(jid)
                 elif action == 'resume':
                     self.manager.resume(jid)
+                elif action == 'extend-review':
+                    self.manager.resume(jid, extend_review=True)
                 else:
                     qid, answer = values.get('question'), values.get('answer')
                     if not isinstance(qid, str) or not isinstance(answer, dict):
@@ -785,7 +862,7 @@ class Handler(BaseHTTPRequestHandler):
             pass
         except PermissionError as exc:
             self.reply({'error': str(exc)}, 403)
-        except (KeyError, ValueError, OSError) as exc:
+        except (KeyError, ValueError, OSError, ReviewBlocked) as exc:
             self.reply({'error': str(exc)}, 400)
 
 

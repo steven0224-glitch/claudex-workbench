@@ -1,5 +1,11 @@
 # Verification record — 2026-09-21
 
+## Bounded continuation and process cleanup
+
+The offline suite passed 46 tests in 15.538 seconds. Added synthetic checks cover propagation of one-call Claude approval, preservation of the latest feedback and cumulative review count, the six-review ceiling, repeated-findings termination, process-spawn failure, assignment failure, and retained project locks when cleanup cannot be confirmed. Additional checks cover broken-pipe cleanup, BLOCKED resume without a fix call, and persisted verdict recovery after a post-review failure, including rejection of stale approval and explicit-budget re-review of a changed report. Added checks also cover files changed during review, the unchanged read-only budget guard, and silence for retained terminal workers. Ordinary resume rejects a stalled job. Existing tests were retained; their process fixture emits ResourceWarnings about its own open pipes.
+
+A disposable copy passed the approval contract check; restoring the faulty empty approval decision made the same check fail. This is a positive/negative verifier check, not a live-provider result. JavaScript syntax and diff whitespace checks passed. Independent inspection and live evidence for the final snapshot remain in local audit records; these offline results alone do not imply independent approval or full end-to-end coverage.
+
 ## Publication boundary
 
 The repository uses an explicit application-file allowlist; runtime data, source materials, real requests/results, local paths and raw review logs stay local. UI examples are generic. The dedicated offline publication test passed (1 test, 0.180 seconds), checking that app files remain eligible while runtime artifacts, arbitrary documents, settings and raw review records are ignored. `node --check static/app.js` passed after the example-button rename. These are publication and syntax checks, not a new live-provider run.
@@ -45,6 +51,12 @@ Fresh implementation inspection 1: REVISE, with material findings on malformed f
 
 Fresh implementation inspection 2: REVISE. The reviewer confirmed inspection-1 fixes, then identified an oversized review packet and a total-runtime watchdog instead of an idle watchdog, plus five low findings. The host accepted them. Fix round 2 bounds inline packets below 200 KB while retaining full evidence in separate files, tracks output idle time, distinguishes timeout reasons, avoids replaying stale remediation feedback, releases the scheduler lock during process termination, expires questions when a worker dies, redacts live pairing values, and rejects known endpoint strings in native approval requests. New regression checks cover the two material findings and state/redaction fixes.
 
-Both permitted implementation inspections and both fix rounds are used. **The final corrections are tested but not independently re-inspected; no final APPROVED verdict is claimed.** The stored reviewer responses in local audit records (excluded from Git) refer to earlier snapshots. The large-packet test uses 5,000 baseline/current entries and 100 large Unicode tool results, verifies the inline size ceiling and full referenced evidence. The watchdog check proves active output survives two hours of elapsed time and idle expiry records its own reason. The final corrections were not subjected to another billed live-provider run.
+At the initial implementation checkpoint, both permitted inspections and fix rounds had been used. Those corrections were tested but had not yet been independently re-inspected. Subsequent bounded continuation is recorded at the start of this document. The stored reviewer responses in local audit records (excluded from Git) refer to earlier snapshots. The large-packet test uses 5,000 baseline/current entries and 100 large Unicode tool results, verifies the inline size ceiling and full referenced evidence. The watchdog check proves active output survives two hours of elapsed time and idle expiry records its own reason. The final corrections were not subjected to another billed live-provider run.
 
 Remaining boundary: Codex endpoint protection is instruction-based for commands that execute without an approval callback; matching at approval time is a limited additional check, not full command interception. Existing hooks and same-OS-user processes remain trusted/out of isolation scope. This is an initial usable build with explicit verification limits.
+
+Recovery checks now include the repeated-findings stop on a persisted verdict and an extension snapshot running without the shared scheduler lock.
+
+Mixed CRLF, LF and lone-CR report content is preserved byte-for-byte through write, saved verdict and recovery; the recovery regression exercises all three.
+
+Extension requests are queued first. The existing run-time baseline check executes outside the scheduler lock before the pending two-review increment is saved. Detected read-only baseline changes cancel that increment and suppress another extension; capped nonextendable states no longer suggest an unavailable button. The new continuation tests check the pending and confirmed budgets separately.

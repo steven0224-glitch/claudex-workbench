@@ -101,10 +101,232 @@ class RegressionTests(unittest.TestCase):
         self.manager.run(j)
         self.assertEqual(j['status'],'blocked')
 
+    def test_explicit_extension_uses_latest_feedback_without_resetting_count(self):
+        j = self.create()
+        self.manager.stage = lambda *_a, **_kw: 'OFFLINE REPORT'
+        verdicts = iter([{'verdict':'REVISE','summary':s,'findings':[{'id':s}]} for s in ('first','latest')])
+        def inspect(*_args):
+            v = next(verdicts)
+            path = self.manager.data / 'runs' / j['id'] / 'artifacts/final-review.json'
+            path.write_text(json.dumps(v), encoding='utf-8')
+            return v
+        self.manager.inspect = inspect
+        self.manager.run(j)
+        self.assertEqual(j['status'], 'blocked')
+        self.assertEqual(j['final_review_count'], 2)
+        self.assertIn('latest', j['final_feedback'])
+        with self.assertRaises(ValueError): self.manager.resume(j['id'])
+        self.manager.resume(j['id'], extend_review=True)
+        self.assertEqual(j['final_review_count'], 2)
+        self.assertEqual(j.get('final_review_limit', 2), 2)
+        self.assertTrue(j['extension_pending'])
+        with self.assertRaises(ValueError): self.manager.resume(j['id'], extend_review=True)
+        prompts = []
+        self.manager.stage = lambda _j, _phase, prompt: prompts.append(prompt) or 'CORRECTED REPORT'
+        self.manager.inspect = lambda *_args: {'verdict':'APPROVED','summary':'Offline accepted','findings':[]}
+        self.manager.run(j)
+        self.assertEqual(j['status'], 'completed')
+        self.assertEqual(j['final_review_limit'], 4)
+        self.assertEqual(j['final_review_count'], 3)
+        self.assertEqual(len(prompts), 1)
+        self.assertIn('latest', prompts[0])
+        j.update(status='blocked', final_review_count=6, final_review_limit=6)
+        with self.assertRaises(ValueError): self.manager.resume(j['id'], extend_review=True)
+
+    def test_repeated_findings_stop_before_extended_limit(self):
+        j = self.create(); j['final_review_limit'] = 6
+        self.manager.stage = lambda *_a, **_kw: 'OFFLINE REPORT'
+        self.manager.inspect = lambda *_a: {'verdict':'REVISE','summary':'Same issue','findings':[{'id':'same'}]}
+        self.manager.run(j)
+        self.assertEqual(j['status'], 'blocked')
+        self.assertEqual(j['final_review_count'], 2)
+        self.assertTrue(j['review_stalled'])
+        with self.assertRaises(ValueError): self.manager.resume(j['id'])
+
+    def test_claude_gate_passes_single_call_approval_to_cli(self):
+        from claude_agent_sdk import ResultMessage
+        from providers import claude
+        cfg = {'kind':'research','readonly':True,'project':str(self.project),
+            'artifact_dir':str(self.root / 'artifacts'),'port':8769,'prompt':'offline only'}
+        for approved in (True, False):
+            with self.subTest(approved=approved):
+                calls, captured = [], {}
+                class Bridge:
+                    async def ask(self, *args, **kwargs):
+                        calls.append(args)
+                        return {'approved':approved}
+                class Client:
+                    def __init__(self, options): captured['options'] = options
+                    async def __aenter__(self): return self
+                    async def __aexit__(self, *_args): pass
+                    async def query(self, _prompt):
+                        gate = captured['options'].hooks['PreToolUse'][0].hooks[0]
+                        captured['decision'] = await gate({'tool_name':'Bash','tool_input':{'command':'echo fixture'}}, 'fixture-id', {})
+                        captured['web'] = await gate({'tool_name':'WebFetch','tool_input':{'url':'https://example.com'}}, 'web-id', {})
+                    async def receive_response(self):
+                        yield ResultMessage(subtype='success',duration_ms=1,duration_api_ms=1,is_error=False,num_turns=1,session_id='offline',result='OFFLINE')
+                with patch('providers.cli_path', return_value='offline-claude.exe'), patch('providers.emit'), patch('claude_agent_sdk.ClaudeSDKClient', Client):
+                    asyncio.run(claude(cfg, Bridge()))
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(captured['decision']['hookSpecificOutput']['permissionDecision'], 'allow' if approved else 'deny')
+                self.assertEqual(captured['web']['hookSpecificOutput']['permissionDecision'], 'deny')
+
     def test_final_document_not_truncated(self):
         value='long report ' * 10000
         self.assertEqual(redact(value),value)
         self.assertIn('truncated',bounded(value))
+
+    def test_blocked_review_resume_does_not_call_fix_worker(self):
+        j = self.create()
+        calls = []
+        self.manager.stage = lambda *_a: calls.append('work') or 'REPORT'
+        self.manager.inspect = lambda *_a: {'verdict':'BLOCKED','summary':'Missing evidence','findings':[{'id':'missing'}]}
+        self.manager.run(j)
+        self.assertEqual(j['status'], 'blocked')
+        self.assertIsNone(j['final_feedback'])
+        self.manager.resume(j['id'])
+        self.manager.inspect = lambda *_a: {'verdict':'APPROVED','summary':'Evidence available','findings':[]}
+        self.manager.run(j)
+        self.assertEqual(calls, ['work'])
+        self.assertEqual(j['status'], 'completed')
+
+    def test_saved_verdict_recovers_after_post_review_failure(self):
+        from app import snapshot
+        report = 'FIRST\r\nSECOND\nTHIRD\rLAST'
+        for verdict_name, changed in [('APPROVED', False), ('APPROVED', True), ('REVISE', False)]:
+            with self.subTest(verdict=verdict_name, changed=changed):
+                j = self.create(); j['final_review_limit'] = 1
+                folder = self.manager.data / 'runs' / j['id'] / 'artifacts'
+                self.manager.stage = lambda *_a: report
+                verdict = {'verdict':verdict_name,'summary':'Offline verdict','findings':[]}
+                def inspect(*_args):
+                    (folder / 'final-review.json').write_text(json.dumps(verdict), encoding='utf-8')
+                    return verdict
+                self.manager.inspect = inspect
+                def fail_after_review(domain, destination):
+                    if destination.name == 'review-copies': raise OSError('synthetic post-review failure')
+                    return snapshot(domain, destination)
+                with patch('app.snapshot', side_effect=fail_after_review): self.manager.run(j)
+                self.assertEqual(j['status'], 'failed')
+                self.assertEqual((folder / 'result.md').read_bytes(), report.encode('utf-8'))
+                self.assertEqual(j['final_review_count'], 1)
+                self.assertEqual(j['pending_final_review']['verdict'], verdict)
+                # Recover the persisted record, not only the mutable in-memory object.
+                j = self.manager.store.jobs()[j['id']]
+                self.manager.jobs[j['id']] = j
+                if changed: (folder / 'result.md').write_text('CHANGED', encoding='utf-8')
+                calls = []
+                self.manager.stage = lambda *_a: calls.append('work') or 'FIXED REPORT'
+                self.manager.inspect = lambda *_a: calls.append('review') or {'verdict':'APPROVED','summary':'Offline accepted','findings':[]}
+                self.manager.resume(j['id'], extend_review=verdict_name == 'REVISE')
+                self.manager.run(j)
+                self.assertEqual(j['status'], 'blocked' if changed else 'completed')
+                self.assertEqual(calls, ['work','review'] if verdict_name == 'REVISE' else [])
+                self.assertEqual(j['final_review_count'], 2 if verdict_name == 'REVISE' else 1)
+                if changed:
+                    self.assertIsNone(j['pending_final_review'])
+                    self.assertIsNotNone(self.manager.extension_review(j))
+                    self.manager.resume(j['id'], extend_review=True)
+                    self.manager.run(j)
+                    self.assertEqual(j['status'], 'completed')
+                    self.assertEqual(calls, ['review'])
+                    self.assertEqual(j['final_review_count'], 2)
+
+    def test_in_review_source_change_gets_fresh_review(self):
+        j = self.create(kind='code', review='final')
+        source = self.project / 'source.txt'
+        source.write_text('before', encoding='utf-8')
+        self.manager.stage = lambda *_a: 'REPORT'
+        def inspect(*_args):
+            source.write_text('during review', encoding='utf-8')
+            return {'verdict':'APPROVED','summary':'Offline stale','findings':[]}
+        self.manager.inspect = inspect
+        self.manager.run(j)
+        self.assertEqual(j['status'], 'blocked')
+        self.assertIsNone(j['pending_final_review'])
+        self.manager.resume(j['id'])
+        calls = []
+        self.manager.inspect = lambda *_a: calls.append('review') or {'verdict':'APPROVED','summary':'Current source','findings':[]}
+        self.manager.run(j)
+        self.assertEqual(j['status'], 'completed')
+        self.assertEqual(calls, ['review'])
+        self.assertEqual(j['final_review_count'], 2)
+
+    def test_recovered_repeated_findings_stop_without_fix(self):
+        from app import snapshot, review_fingerprint
+        j = self.create()
+        folder = self.manager.data / 'runs' / j['id']
+        (folder / 'artifacts').mkdir(parents=True)
+        (folder / 'artifacts/result.md').write_text('REPORT', encoding='utf-8')
+        verdict = {'verdict':'REVISE','summary':'Same issue','findings':[{'id':'same'}]}
+        j.update(work_done=True, result='REPORT', final_review_count=2, final_review_limit=4,
+            last_findings=json.dumps(verdict['findings'], ensure_ascii=False, sort_keys=True),
+            pending_final_review={'verdict':verdict,'fingerprint':review_fingerprint(snapshot(self.project, folder/'copies'), 'REPORT')})
+        self.manager.stage = lambda *_a: self.fail('Recovered repeated findings must stop before fixing')
+        self.manager.run(j)
+        self.assertEqual(j['status'], 'blocked')
+        self.assertTrue(j['review_stalled'])
+        self.assertIsNone(j['pending_final_review'])
+        self.assertEqual(j['final_review_count'], 2)
+
+    def test_extension_snapshot_does_not_hold_global_lock(self):
+        from app import snapshot
+        j = self.create(); j['final_review_limit'] = 1
+        verdict = {'verdict':'REVISE','summary':'Offline issue','findings':[]}
+        self.manager.stage = lambda *_a: 'REPORT'
+        def inspect(*_a):
+            path = self.manager.data / 'runs' / j['id'] / 'artifacts/final-review.json'
+            path.write_text(json.dumps(verdict), encoding='utf-8')
+            return verdict
+        self.manager.inspect = inspect
+        self.manager.run(j)
+        self.manager.inspect = lambda *_a: {'verdict':'APPROVED','summary':'Current report','findings':[]}
+        started, release = threading.Event(), threading.Event()
+        failures = []
+        def slow_snapshot(*args):
+            started.set(); release.wait(3)
+            return snapshot(*args)
+        def resume():
+            try:
+                self.manager.resume(j['id'], extend_review=True)
+                self.manager.run(j)
+            except Exception as exc: failures.append(str(exc))
+        with patch('app.snapshot', side_effect=slow_snapshot):
+            thread = threading.Thread(target=resume); thread.start()
+            try:
+                self.assertTrue(started.wait(1))
+                acquired = self.manager.cv.acquire(timeout=.2)
+                if acquired: self.manager.cv.release()
+                self.assertTrue(acquired)
+                self.assertEqual(j['final_review_limit'], 1)
+            finally:
+                release.set(); thread.join(5)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(failures, [])
+        self.assertEqual(j['final_review_count'], 2)
+        self.assertEqual(j['final_review_limit'], 3)
+
+    def test_extension_respects_changed_readonly_sources_before_budget(self):
+        source = self.project / 'source.txt'
+        source.write_text('original', encoding='utf-8')
+        j = self.create(); j['final_review_limit'] = 1
+        self.manager.stage = lambda *_a: 'REPORT'
+        verdict = {'verdict':'REVISE','summary':'Offline issue','findings':[]}
+        def inspect(*_args):
+            folder = self.manager.data / 'runs' / j['id'] / 'artifacts'
+            (folder / 'final-review.json').write_text(json.dumps(verdict), encoding='utf-8')
+            return verdict
+        self.manager.inspect = inspect
+        self.manager.run(j)
+        self.assertIsNotNone(self.manager.extension_review(j))
+        source.write_text('external change', encoding='utf-8')
+        self.manager.resume(j['id'], extend_review=True)
+        self.manager.run(j)
+        self.assertEqual(j['status'], 'blocked')
+        self.assertTrue(j['baseline_changed'])
+        self.assertIsNone(self.manager.extension_review(j))
+        self.assertEqual(j['final_review_limit'], 1)
+        self.assertEqual(j['final_review_count'], 1)
 
     def test_final_result_excludes_progress(self):
         self.assertEqual(final_answer([('commentary','Working'),('final_answer','Done')]),'Done')

@@ -148,7 +148,7 @@ async def claude(cfg, bridge):
         if (readonly or research) and (name in ('Bash', 'PowerShell', 'Agent', 'Task') or name.startswith('mcp__')):
             answer = await bridge.ask('approval', f'{name} 실행 허용', details=inputs,
                 explanation='프로젝트 원본과 자료 범위를 유지하는 작업인지 확인해주세요. 새 문헌 수집은 별도 요청 대상입니다.')
-            return {} if answer.get('approved') is True else deny('User did not approve this tool call.')
+            return {'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'permissionDecision': 'allow'}} if answer.get('approved') is True else deny('User did not approve this tool call.')
         return {}
 
     async def permission(name, inputs, context):

@@ -19,6 +19,7 @@
 /tests/*
 !/tests/test_app.py
 !/tests/test_regressions.py
+!/tests/test_process_failures.py
 !/docs/
 /docs/*
 !/docs/transport-notes.md
