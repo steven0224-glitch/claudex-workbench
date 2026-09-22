@@ -48,10 +48,10 @@
       <div class="execution-column">
         <fieldset class="execution-settings"><legend>모델과 협업 설정</legend>
 <div class="model-grid">
-<label>Claude 모델 ID<input id="claude-model" list="claude-models" maxlength="128" placeholder="비워두면 CLI 기본값" autocomplete="off"></label>
-<label>Claude 노력<select id="claude-effort" aria-label="Claude 노력"><option value="">CLI 기본값</option><option value="low">low</option><option value="medium">medium</option><option value="high">high</option><option value="xhigh">xhigh</option><option value="max">max</option></select></label>
-<label>Codex 모델 ID<input id="codex-model" list="codex-models" maxlength="128" placeholder="비워두면 CLI 기본값" autocomplete="off"></label>
-<label>Codex 노력<select id="codex-effort" aria-label="Codex 노력"><option value="">CLI 기본값</option><option value="low">low</option><option value="medium">medium</option><option value="high">high</option><option value="xhigh">xhigh</option><option value="max">max</option></select></label>
+<div class="model-picker"><label for="claude-model">Claude 모델 ID</label><input id="claude-model" list="claude-models" maxlength="128" placeholder="비워두면 CLI 기본값" autocomplete="off"></div>
+<label>Claude 노력<select id="claude-effort" aria-label="Claude 노력"><option value="">CLI 기본값</option><option value="low">low</option><option value="medium" selected>medium</option><option value="high">high</option><option value="xhigh">xhigh</option><option value="max">max</option></select></label>
+<div class="model-picker"><label for="codex-model">Codex 모델 ID</label><input id="codex-model" list="codex-models" maxlength="128" placeholder="비워두면 CLI 기본값" autocomplete="off"></div>
+<label>Codex 노력<select id="codex-effort" aria-label="Codex 노력"><option value="">CLI 기본값</option><option value="low">low</option><option value="medium" selected>medium</option><option value="high">high</option><option value="xhigh">xhigh</option><option value="max">max</option></select></label>
 </div>
 <datalist id="claude-models"><option value="claude-opus-5[1m]"><option value="opus"><option value="sonnet"><option value="haiku"></datalist>
 <datalist id="codex-models"><option value="gpt-6-astra"><option value="gpt-5.6-sol"><option value="gpt-5.6-terra"><option value="gpt-5.6-luna"></datalist>

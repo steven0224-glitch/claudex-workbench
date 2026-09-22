@@ -35,6 +35,33 @@ function renderQuestions(questions){const nextKey=JSON.stringify(questions.map(q
 function renderArtifacts(files){const target=$('artifacts');target.replaceChildren();for(const file of files){const button=node('button',file,'artifact');button.addEventListener('click',async()=>{try{const response=await fetch(`/api/artifacts/${state.selected}/${encodeURIComponent(file)}`,{headers:{Authorization:'Bearer '+state.token}});if(!response.ok)throw new Error('결과 파일을 열 수 없습니다.');const blob=await response.blob(),url=URL.createObjectURL(blob),a=node('a');a.href=url;a.download=file;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);}catch(error){notice(error.message);}});target.append(button);}if(!files.length)target.append(node('p','생성된 파일이 여기에 모입니다.','quiet'));}
 function setView(view){state.view=view;for(const name of ['timeline','result','review'])$(name).hidden=name!==view;for(const tab of document.querySelectorAll('[data-view]'))tab.setAttribute('aria-selected',String(tab.dataset.view===view));}
 function readExecution(){return {claude:{model:$('claude-model').value.trim(),effort:$('claude-effort').value},codex:{model:$('codex-model').value.trim(),effort:$('codex-effort').value},subagents:$('subagents').checked};}
+function setupModelPickers(){
+  const pickers=[];
+  for(const provider of ['claude','codex']){
+    const input=$(provider+'-model'),wrapper=input.parentElement,menu=node('div',undefined,'model-options');
+    menu.id=provider+'-options';menu.hidden=true;menu.setAttribute('role','group');menu.setAttribute('aria-label',names[provider]+' 모델 후보');
+    input.setAttribute('aria-controls',menu.id);
+    for(const option of $(provider+'-models').options){
+      const button=node('button',option.value);button.type='button';
+      button.addEventListener('click',()=>{input.value=option.value;input.dispatchEvent(new Event('input',{bubbles:true}));input.focus();menu.hidden=true;});
+      menu.append(button);
+    }
+    wrapper.append(menu);input.removeAttribute('list');pickers.push(menu);
+    const open=()=>{for(const other of pickers)other.hidden=other!==menu;};
+    wrapper.addEventListener('pointerenter',open);
+    wrapper.addEventListener('pointerleave',()=>{if(!wrapper.contains(document.activeElement))menu.hidden=true;});
+    wrapper.addEventListener('focusin',open);
+    wrapper.addEventListener('focusout',event=>{if(!wrapper.contains(event.relatedTarget))menu.hidden=true;});
+    input.addEventListener('click',open);
+    wrapper.addEventListener('keydown',event=>{
+      if(event.key==='Escape'&&!menu.hidden){event.preventDefault();event.stopPropagation();input.focus();menu.hidden=true;}
+      if(event.key==='ArrowDown'||event.key==='ArrowUp'){
+        event.preventDefault();open();const buttons=Array.from(menu.children),index=buttons.indexOf(document.activeElement);
+        buttons[index<0?(event.key==='ArrowDown'?0:buttons.length-1):(index+(event.key==='ArrowDown'?1:-1)+buttons.length)%buttons.length].focus();
+      }
+    });
+  }
+}
 function executionSummary(job){const settings=job.execution||{};return ['claude','codex'].map(p=>`${names[p]}: ${settings[p]?.model||'CLI 기본값'} / ${settings[p]?.effort||'CLI 기본 노력'}`).join(' · ')+` · 서브에이전트 ${settings.subagents?'허용 (단계당 2회)':'끔'}`;}
 function compose(example=false){$('form-error').textContent='';if(example){$('request').value=researchRequest;$('kind').value='research';}if(!$('project').value)$('project').value=sessionStorage.getItem('claudex-project')||'';$('compose').showModal();$('request').focus();}
 async function stream(){while(state.token){try{const response=await fetch('/api/events?after='+state.after,{headers:{Authorization:'Bearer '+state.token}});if(!response.ok)throw new Error('연결을 다시 확인하고 있습니다.');$('connection').textContent='작업실 연결됨';$('connection-dot').className='online';const reader=response.body.getReader(),decoder=new TextDecoder();let buffer='';while(true){const {value,done}=await reader.read();if(done)break;buffer+=decoder.decode(value,{stream:true});let newline;while((newline=buffer.indexOf('\n'))>=0){const text=buffer.slice(0,newline);buffer=buffer.slice(newline+1);if(!text)continue;const event=JSON.parse(text);if(event.id){state.after=event.id;if(event.kind==='paired')notice(event.text);scheduleRefresh();}}}}catch(error){$('connection').textContent='다시 연결하는 중';$('connection-dot').className='';await new Promise(resolve=>setTimeout(resolve,1800));}}}
@@ -42,4 +69,5 @@ async function boot(){const params=new URLSearchParams(location.hash.slice(1)),n
 $('new-job').addEventListener('click',()=>state.token?compose():notice('먼저 이 PC에서 앱 화면을 연결하세요.'));$('welcome-new').addEventListener('click',()=>compose());$('research-example').addEventListener('click',()=>compose(true));$('close-compose').addEventListener('click',()=>$('compose').close());$('menu').addEventListener('click',()=>{$('sidebar').classList.toggle('open');$('menu').setAttribute('aria-expanded',String($('sidebar').classList.contains('open')));});document.querySelectorAll('[data-view]').forEach(tab=>tab.addEventListener('click',()=>setView(tab.dataset.view)));$('reopen').addEventListener('click',async()=>{try{await api('/api/reopen',{});$('pair-error').textContent='새로 열린 앱 화면에서 계속하세요.';}catch(error){$('pair-error').textContent=error.message;}});$('limit').addEventListener('change',async()=>{try{await api('/api/settings',{limit:Number($('limit').value)});}catch(error){notice(error.message);}});
 $('job-form').addEventListener('submit',async event=>{event.preventDefault();$('submit-job').disabled=true;$('form-error').textContent='';try{const job=await api('/api/jobs',{request:$('request').value,project:$('project').value,kind:$('kind').value,lead:$('lead').value,review:$('review-mode').value,allow_edit:$('allow-edit').checked,execution:readExecution(),required_files:$('required-files').value.split(/\r?\n/).map(p=>p.trim()).filter(Boolean)});sessionStorage.setItem('claudex-project',$('project').value);$('compose').close();$('request').value='';$('required-files').value='';await selectJob(job.id);}catch(error){$('form-error').textContent=error.message;}finally{$('submit-job').disabled=false;}});
 for(const action of ['stop','resume','extend-review'])$(action).addEventListener('click',async()=>{try{await api(`/api/jobs/${state.selected}/${action}`,{});await refresh();}catch(error){notice(error.message);}});
+setupModelPickers();
 boot();
