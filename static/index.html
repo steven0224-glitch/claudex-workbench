@@ -48,14 +48,15 @@
       <div class="execution-column">
         <fieldset class="execution-settings"><legend>모델과 협업 설정</legend>
 <div class="model-grid">
-<div class="model-picker"><label for="claude-model">Claude 모델 ID</label><input id="claude-model" list="claude-models" maxlength="128" placeholder="비워두면 CLI 기본값" autocomplete="off"></div>
+<div class="model-picker"><label for="claude-model">Claude 모델 ID</label><input id="claude-model" list="claude-models" value="fable" maxlength="128" placeholder="비워두면 CLI 기본값" autocomplete="off"></div>
 <label>Claude 노력<select id="claude-effort" aria-label="Claude 노력"><option value="">CLI 기본값</option><option value="low">low</option><option value="medium" selected>medium</option><option value="high">high</option><option value="xhigh">xhigh</option><option value="max">max</option></select></label>
 <div class="model-picker"><label for="codex-model">Codex 모델 ID</label><input id="codex-model" list="codex-models" maxlength="128" placeholder="비워두면 CLI 기본값" autocomplete="off"></div>
 <label>Codex 노력<select id="codex-effort" aria-label="Codex 노력"><option value="">CLI 기본값</option><option value="low">low</option><option value="medium" selected>medium</option><option value="high">high</option><option value="xhigh">xhigh</option><option value="max">max</option></select></label>
 </div>
-<datalist id="claude-models"><option value="claude-opus-5[1m]"><option value="opus"><option value="sonnet"><option value="haiku"></datalist>
-<datalist id="codex-models"><option value="gpt-6-astra"><option value="gpt-5.6-sol"><option value="gpt-5.6-terra"><option value="gpt-5.6-luna"></datalist>
+<datalist id="claude-models"><option value="fable"><option value="sonnet"><option value="opus"><option value="haiku"><option value="claude-fable-5-1"><option value="claude-opus-5[1m]"></datalist>
+<datalist id="codex-models"><option value="astra"><option value="sol"><option value="terra"><option value="luna"></datalist>
 <p class="field-help">이 작업의 주 담당자·독립 검토·서브에이전트에 적용합니다. 사용 가능한 모델 ID를 직접 입력할 수도 있습니다. 모델·노력 조합을 CLI가 지원하지 않으면 오류를 표시합니다.</p>
+<p class="field-help">짧은 이름도 입력할 수 있습니다. Claude는 fable·sonnet·opus·haiku, Codex는 astra·sol·terra·luna를 지원합니다. astra는 gpt-6-astra로 전달됩니다.</p>
 <label class="check-label"><span>서브에이전트 호출 허용</span><input id="subagents" type="checkbox" role="switch" aria-describedby="subagent-help"></label>
 <p class="field-help" id="subagent-help">주 작업 단계마다 최대 2회, 호출당 10분. 별도 세션에서 읽기·분석을 맡기고 결과를 받습니다. 재위임은 차단하며 권한 요청은 직접 답합니다. 계획·독립 검사에서는 사용하지 않습니다. 추가 사용량이 발생할 수 있습니다.</p>
 </fieldset>

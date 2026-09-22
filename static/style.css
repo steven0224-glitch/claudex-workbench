@@ -9,6 +9,7 @@ button{cursor:pointer;color:var(--ink);border:1px solid transparent;border-radiu
 button:active:not(:disabled){transform:scale(.97)}
 button:disabled{cursor:wait;opacity:.55;box-shadow:none}
 :where(button,a,input,textarea,select,summary):focus-visible{outline:3px solid var(--accent);outline-offset:3px}
+button:focus{outline:none;border-color:#9dccf2!important;box-shadow:inset 0 0 0 1px #b9def5!important}
 a{color:var(--accent);text-underline-offset:3px}
 summary{cursor:pointer}
 input,textarea,select{min-width:0;border:1px solid #bbc6d5;background:#ffffffed;border-radius:9px;color:var(--ink);caret-color:var(--accent)}
@@ -242,6 +243,7 @@ dialog::backdrop{background:#24334a40;backdrop-filter:blur(6px)}
   .check-label input::before{display:none}
   .tabs button[aria-selected=true]{border:2px solid Highlight}
   button{border:1px solid ButtonText}
+  button:focus-visible{outline:2px solid Highlight;outline-offset:0}
 }
 @media(prefers-reduced-motion:reduce){
   *,*::before,*::after{transition:none!important;scroll-behavior:auto!important}

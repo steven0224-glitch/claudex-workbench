@@ -34,7 +34,11 @@ function renderQuestions(questions){const nextKey=JSON.stringify(questions.map(q
   const approve=node('button',q.question_type==='approval'||q.question_type==='form'?'이번 요청 허용':'답변 전달','primary');approve.type='submit';form.append(approve);const err=node('p','','form-error');form.append(err);async function answer(approved){approve.disabled=true;try{await api(`/api/jobs/${q.job}/answer`,{question:q.id,answer:{text:draft.text,values:draft.values,approved}});delete state.drafts[q.id];await refresh();}catch(error){err.textContent=error.message;approve.disabled=false;}}form.addEventListener('submit',event=>{event.preventDefault();answer(true);});if(q.question_type==='approval'||q.question_type==='form'){const deny=node('button','허용하지 않기','secondary');deny.type='button';deny.addEventListener('click',()=>answer(false));form.append(deny);}target.append(form);}}
 function renderArtifacts(files){const target=$('artifacts');target.replaceChildren();for(const file of files){const button=node('button',file,'artifact');button.addEventListener('click',async()=>{try{const response=await fetch(`/api/artifacts/${state.selected}/${encodeURIComponent(file)}`,{headers:{Authorization:'Bearer '+state.token}});if(!response.ok)throw new Error('결과 파일을 열 수 없습니다.');const blob=await response.blob(),url=URL.createObjectURL(blob),a=node('a');a.href=url;a.download=file;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);}catch(error){notice(error.message);}});target.append(button);}if(!files.length)target.append(node('p','생성된 파일이 여기에 모입니다.','quiet'));}
 function setView(view){state.view=view;for(const name of ['timeline','result','review'])$(name).hidden=name!==view;for(const tab of document.querySelectorAll('[data-view]'))tab.setAttribute('aria-selected',String(tab.dataset.view===view));}
-function readExecution(){return {claude:{model:$('claude-model').value.trim(),effort:$('claude-effort').value},codex:{model:$('codex-model').value.trim(),effort:$('codex-effort').value},subagents:$('subagents').checked};}
+function readExecution(){
+  const model=$('codex-model').value.trim();
+  const aliases=new Map([['astra','gpt-6-astra'],['sol','gpt-5.6-sol'],['terra','gpt-5.6-terra'],['luna','gpt-5.6-luna']]);
+  return {claude:{model:$('claude-model').value.trim(),effort:$('claude-effort').value},codex:{model:aliases.get(model.toLowerCase())||model,effort:$('codex-effort').value},subagents:$('subagents').checked};
+}
 function setupModelPickers(){
   const pickers=[];
   for(const provider of ['claude','codex']){
