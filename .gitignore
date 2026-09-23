@@ -7,6 +7,7 @@
 !/VERIFICATION.md
 !/app.py
 !/workflows.py
+!/science_mcp.py
 !/providers.py
 !/preflight.py
 !/processes.py
@@ -25,6 +26,7 @@
 /tests/*
 !/tests/test_app.py
 !/tests/test_workflows.py
+!/tests/test_science_mcp.py
 !/tests/test_regressions.py
 !/tests/test_process_failures.py
 !/tests/test_preflight_recovery.py

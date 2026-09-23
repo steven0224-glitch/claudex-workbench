@@ -22,6 +22,7 @@ import webbrowser
 
 from processes import Job
 import workflows
+import science_mcp
 from workflows import canonical, overlaps
 from providers import cli_path, installed_runner, redact, execution_settings
 
@@ -878,14 +879,21 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         try:
             path = urlparse(self.path).path
-            self.boundary(auth=path not in ('/api/pair', '/api/reopen'), mutation=True)
+            self.boundary(auth=path not in ('/api/pair', '/api/reopen', '/api/science-mcp'), mutation=True)
+            if path == '/api/science-mcp':
+                science_mcp.authorize(self.manager, self.headers.get('Authorization'))
             length = int(self.headers.get('Content-Length', '0'))
-            if length < 0 or length > 200000 or self.headers.get_content_type() != 'application/json':
+            body_limit = 800000 if path == '/api/science-mcp' else 200000
+            if length < 0 or length > body_limit or self.headers.get_content_type() != 'application/json':
                 raise ValueError('JSON 요청의 크기 또는 형식이 잘못됐습니다.')
             values = json.loads(self.rfile.read(length) or b'{}')
             if not isinstance(values, dict):
                 raise ValueError('JSON 객체가 필요합니다.')
-            if path == '/api/pair':
+            if path == '/api/science-mcp':
+                self.reply(science_mcp.dispatch(self.manager, values))
+            elif path == '/api/science-mcp/setup':
+                self.reply(science_mcp.setup(self.manager))
+            elif path == '/api/pair':
                 self.reply({'token': self.manager.pair(values.get('nonce'))})
             elif path == '/api/reopen':
                 self.manager.reopen()

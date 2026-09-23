@@ -288,16 +288,28 @@ def science(manager, jid, values):
         else:
             item = next((x for x in job.get('science_handoffs', []) if x['id'] == values.get('id')), None)
             if not item: raise ValueError('Science 요청을 먼저 준비하세요.')
-            if action == 'return':
+            if action == 'share':
+                enabled, auto = values.get('enabled'), values.get('auto_continue', False)
+                if type(enabled) is not bool or type(auto) is not bool:
+                    raise ValueError('MCP 전달과 자동 검토 설정을 확인하세요.')
+                item.update(mcp_enabled=enabled, auto_continue=auto if enabled else False)
+            elif action == 'return':
                 body = values.get('text')
                 if not isinstance(body, str) or not body.strip() or len(body) > 100000:
                     raise ValueError('결과 본문은 1~100,000자로 입력하세요.')
                 if item.get('result_file'): raise ValueError('이미 가져온 결과입니다. 새 요청으로 다음 버전을 보존하세요.')
                 name = 'science-result-' + item['id'] + '.md'
-                (folder / name).write_text(body, encoding='utf-8')
+                (folder / name).write_bytes(body.encode('utf-8'))
                 item.update(result_file=name, sha256=digest(folder/name), status='imported', returned=time.time())
             elif action == 'continue':
                 if item.get('child_id'): return {'child_id': item['child_id']}
+                # Recover a child persisted before a crash could save the parent link.
+                existing = next((j for j in manager.jobs.values() if j.get('parent_id') == jid
+                                 and j.get('science_handoff_id') == item['id']), None)
+                if existing:
+                    item.update(child_id=existing['id'], status='linked')
+                    manager.store.save(job)
+                    return {'child_id': existing['id']}
                 if not item.get('result_file'): raise ValueError('Science 결과를 먼저 가져오세요.')
                 report = folder / item['result_file']
                 if digest(report) != item['sha256']: raise ValueError('가져온 결과 파일이 변경됐습니다. 새 요청으로 다시 등록하세요.')
@@ -314,5 +326,5 @@ def science(manager, jid, values):
                 item.update(child_id=child['id'], status='linked')
             else: raise ValueError('Science 연결 동작을 확인하세요.')
         manager.store.save(job)
-        manager.store.event(jid, {'kind': 'science_handoff', 'text': {'prepare':'Science 전달 요청 준비 · 아직 전송하지 않음', 'return':'사용자 제공 Science 결과 보관 · 검증 전', 'continue':'Claude 종합 · Codex 최종 검토 작업 연결'}[action], 'handoff_id': item['id']})
+        manager.store.event(jid, {'kind': 'science_handoff', 'text': {'prepare':'Science 전달 요청 준비 · 아직 전송하지 않음', 'share':'Science MCP 전달 설정 변경', 'return':'외부 Science 결과 보관 · 검증 전', 'continue':'Claude 종합 · Codex 최종 검토 작업 연결'}[action], 'handoff_id': item['id']})
         return {'ok': True, 'handoff': item, 'packet': packet if action == 'prepare' else None, 'child_id': item.get('child_id')}
