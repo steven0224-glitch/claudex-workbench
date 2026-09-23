@@ -98,6 +98,47 @@ class ScienceMCPTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['child_id'],children[0]['id'])
         self.assertEqual(len([j for j in self.manager.jobs.values() if j.get('parent_id')==self.jid]),1)
 
+    async def test_science_runtime_mailbox_without_http(self):
+        from mcp import ClientSession, StdioServerParameters
+        from mcp.client.stdio import stdio_client
+        runtime = Path.home()/'.claude-science/conda/envs/claude-science-mcp'
+        runtime = runtime/('python.exe' if os.name == 'nt' else 'bin/python')
+        if not runtime.is_file():
+            self.skipTest('Science bundled Python is not installed')
+        root = self.manager.data/'science-mailbox'
+        token = self.cfg['env']['CLAUDEX_SCIENCE_TOKEN']
+        # A malformed sender must not kill the host worker or reach dispatch.
+        invalid = root/('a'*32+'.request')
+        science_mcp.write_message(invalid, {'token':'잘못된 키','expires':0,'values':{'action':'list'}})
+        science_mcp.mailbox_poll(self.manager)
+        self.assertIn('error',science_mcp.read_message(invalid.with_suffix('.response')))
+        worker=threading.Thread(target=science_mcp.mailbox_worker,args=(self.manager,),daemon=True)
+        worker.start()
+        try:
+            env={**os.environ,'CLAUDEX_SCIENCE_TOKEN':token,'CLAUDEX_SCIENCE_MAILBOX':str(root),
+                 'CLAUDEX_URL':'http://127.0.0.1:1'}  # HTTP cannot serve this exchange.
+            params=StdioServerParameters(command=str(runtime),args=self.cfg['args'],env=env)
+            async with stdio_client(params) as (read,write):
+                async with ClientSession(read,write) as session:
+                    await session.initialize()
+                    self.assertEqual({t.name for t in (await session.list_tools()).tools},
+                                     {'list_requests','get_request','submit_result'})
+                    args={'job_id':self.jid,'handoff_id':self.sid}
+                    self.assertTrue((await session.call_tool('get_request',args)).is_error)
+                    workflows.science(self.manager,self.jid,{'action':'share','id':self.sid,'enabled':True,'auto_continue':False})
+                    self.assertIn('Synthetic arithmetic check',str(await session.call_tool('get_request',args)))
+                    for _ in range(2):
+                        result=await session.call_tool('submit_result',{**args,'text':'합계 12\n평균 4\n출처: 합성 입력'})
+                        self.assertFalse(result.is_error)
+                    self.assertEqual(len(self.launched),1)
+                    self.assertTrue((await session.call_tool('submit_result',{**args,'text':'changed'})).is_error)
+                    workflows.science(self.manager,self.jid,{'action':'share','id':self.sid,'enabled':False})
+                    self.assertTrue((await session.call_tool('get_request',args)).is_error)
+        finally:
+            self.manager.closing=True
+            worker.join(5)
+        self.assertFalse(worker.is_alive())
+
 
 if __name__ == '__main__':
     unittest.main()

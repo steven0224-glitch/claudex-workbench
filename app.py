@@ -987,6 +987,7 @@ def main():
     server.daemon_threads = True
     server.manager = manager
     threading.Thread(target=manager.watchdog, daemon=True).start()
+    threading.Thread(target=science_mcp.mailbox_worker, args=(manager,), daemon=True).start()
     if args.open:
         manager.reopen()
     print(f'Claudex Workbench: {manager.origin} (pair using start.ps1)', flush=True)

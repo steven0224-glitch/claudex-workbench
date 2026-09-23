@@ -121,12 +121,14 @@ Claude 모델의 초기값은 `fable`이며 Claude Code가 지원하는 `sonnet`
 
 ### MCP로 요청·결과 전달
 
-Science 연결 창의 **MCP 연결 설정 보기**에서 이 PC에 맞는 Command, Arguments, Environment를 확인합니다. Science의 Settings → Connectors → Add connector → Local command에 등록합니다. Windows에서는 실행 파일을 직접 지정하며 PowerShell·배치 래퍼를 쓰지 않습니다. 설치된 MCP SDK 2.2.0을 사용합니다.
+Science 연결 창의 **MCP 연결 설정 보기**에서 Name, Command line, Environment variables를 확인합니다. Science의 Settings → Connectors → Add connector → Local command에 등록합니다. 이름은 `workbench-handoff`이며 Science에 이미 설치된 Python과 MCP를 사용합니다. MCP 1.x와 2.x의 도구 API를 지원하며 Science 환경에 패키지를 추가하지 않습니다. Windows에서는 실행 파일을 직접 지정하고 PowerShell·배치 래퍼를 쓰지 않습니다.
+
+Science는 외부 Python 실행 경로와 로컬 네트워크 접근을 제한합니다. 따라서 Science용 설정은 HTTP 대신 `.local/science-mailbox` 전용 폴더를 통해 실행 중인 앱과 메시지를 교환합니다. 연결 창에 표시된 `[sandbox] user_read_paths`에는 커넥터 코드만 담긴 전용 폴더만, `user_write_paths`에는 전달 폴더만 사용자가 허용한 뒤 Science를 재시작합니다. 기존 설정과 목록은 유지하고 병합하세요. 앱 전체나 연구 원본 폴더를 허용하지 않습니다. 이 설정은 Science 샌드박스의 경로 허용이며 도구별 승인은 별도로 유지됩니다.
 
 커넥터는 `list_requests`, `get_request`, `submit_result` 세 도구만 제공합니다. 각 요청에서 **MCP로 전달 허용**을 눌러야 보이며, 해제하면 읽기·결과 반환 모두 차단됩니다. 일반 앱 제어용 키와 다른 전달 전용 키를 사용합니다. Science에 표시된 프로그램·파일·네트워크 접근 승인과 도구 승인 요청은 사용자가 확인해야 합니다. 설정의 키와 실행 경로는 로컬에만 보관하세요.
 
 Science에서 **시작 문장 복사**로 복사한 문장을 보내면 지정한 요청을 읽고 분석 결과를 도구로 반환할 수 있습니다. **결과 반환 후 자동 시작**을 켠 요청은 기존 모델·노력·실행 한도로 읽기 전용 Claude 종합·Codex 검토를 시작합니다. 동일 본문의 재전송은 같은 결과·후속 작업을 반환하고, 다른 본문으로 덮어쓰기는 거부합니다. 반환은 독립 검토 통과를 의미하지 않습니다. 자동 시작에 실패해도 받은 결과는 보관되며 앱에서 이어갈 수 있습니다.
 
-Science를 외부에서 깨우거나 사용자 질문·권한 요청에 대신 답하지 않습니다. 공유된 요청 본문을 읽었다는 기록과 실제 분석 완료는 구분합니다. Science 샌드박스에서 로컬 프로그램이나 loopback 연결이 허용되지 않는 환경은 별도 연결 확인이 필요합니다. 연결을 위해 샌드박스를 해제하지 않습니다.
+Science를 외부에서 깨우거나 사용자 질문·권한 요청에 대신 답하지 않습니다. 공유된 요청 본문을 읽었다는 기록과 실제 분석 완료는 구분합니다. 전달 폴더에는 공유한 요청과 결과가 잠시 기록되므로 Git에 포함하지 않습니다. 응답 후 메시지를 정리하며, 중단으로 남은 메시지는 앱이 실행 중일 때 2분 뒤 정리합니다. 결과 원본은 기존 작업 기록에 보존합니다. 샌드박스 경로 권한 적용과 Science 내 실제 도구 호출은 별도로 확인해야 합니다. 연결을 위해 샌드박스를 해제하거나 공개 서버를 만들지 않습니다. 기존 stdio-to-HTTP 경로는 일반 MCP 클라이언트용으로 유지합니다.
 
 공식 설정 안내: https://claude.com/docs/claude-science/custom-connectors

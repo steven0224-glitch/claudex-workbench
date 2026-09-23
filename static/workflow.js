@@ -1,4 +1,88 @@
 'use strict';
+const chatIcons={"claude": "<svg fill=\"#a45236\" fill-rule=\"evenodd\" height=\"1em\" style=\"flex:none;line-height:1\" viewBox=\"0 0 24 24\" width=\"1em\" xmlns=\"http://www.w3.org/2000/svg\"><title>Claude</title><path d=\"M4.709 15.955l4.72-2.647.08-.23-.08-.128H9.2l-.79-.048-2.698-.073-2.339-.097-2.266-.122-.571-.121L0 11.784l.055-.352.48-.321.686.06 1.52.103 2.278.158 1.652.097 2.449.255h.389l.055-.157-.134-.098-.103-.097-2.358-1.596-2.552-1.688-1.336-.972-.724-.491-.364-.462-.158-1.008.656-.722.881.06.225.061.893.686 1.908 1.476 2.491 1.833.365.304.145-.103.019-.073-.164-.274-1.355-2.446-1.446-2.49-.644-1.032-.17-.619a2.97 2.97 0 01-.104-.729L6.283.134 6.696 0l.996.134.42.364.62 1.414 1.002 2.229 1.555 3.03.456.898.243.832.091.255h.158V9.01l.128-1.706.237-2.095.23-2.695.08-.76.376-.91.747-.492.584.28.48.685-.067.444-.286 1.851-.559 2.903-.364 1.942h.212l.243-.242.985-1.306 1.652-2.064.73-.82.85-.904.547-.431h1.033l.76 1.129-.34 1.166-1.064 1.347-.881 1.142-1.264 1.7-.79 1.36.073.11.188-.02 2.856-.606 1.543-.28 1.841-.315.833.388.091.395-.328.807-1.969.486-2.309.462-3.439.813-.042.03.049.061 1.549.146.662.036h1.622l3.02.225.79.522.474.638-.079.485-1.215.62-1.64-.389-3.829-.91-1.312-.329h-.182v.11l1.093 1.068 2.006 1.81 2.509 2.33.127.578-.322.455-.34-.049-2.205-1.657-.851-.747-1.926-1.62h-.128v.17l.444.649 2.345 3.521.122 1.08-.17.353-.608.213-.668-.122-1.374-1.925-1.415-2.167-1.143-1.943-.14.08-.674 7.254-.316.37-.729.28-.607-.461-.322-.747.322-1.476.389-1.924.315-1.53.286-1.9.17-.632-.012-.042-.14.018-1.434 1.967-2.18 2.945-1.726 1.845-.414.164-.717-.37.067-.662.401-.589 2.388-3.036 1.44-1.882.93-1.086-.006-.158h-.055L4.132 18.56l-1.13.146-.487-.456.061-.746.231-.243 1.908-1.312-.006.006z\"></path></svg>", "codex": "<svg fill=\"#202528\" fill-rule=\"evenodd\" height=\"1em\" style=\"flex:none;line-height:1\" viewBox=\"0 0 24 24\" width=\"1em\" xmlns=\"http://www.w3.org/2000/svg\"><title>OpenAI</title><path d=\"M9.205 8.658v-2.26c0-.19.072-.333.238-.428l4.543-2.616c.619-.357 1.356-.523 2.117-.523 2.854 0 4.662 2.212 4.662 4.566 0 .167 0 .357-.024.547l-4.71-2.759a.797.797 0 00-.856 0l-5.97 3.473zm10.609 8.8V12.06c0-.333-.143-.57-.429-.737l-5.97-3.473 1.95-1.118a.433.433 0 01.476 0l4.543 2.617c1.309.76 2.189 2.378 2.189 3.948 0 1.808-1.07 3.473-2.76 4.163zM7.802 12.703l-1.95-1.142c-.167-.095-.239-.238-.239-.428V5.899c0-2.545 1.95-4.472 4.591-4.472 1 0 1.927.333 2.712.928L8.23 5.067c-.285.166-.428.404-.428.737v6.898zM12 15.128l-2.795-1.57v-3.33L12 8.658l2.795 1.57v3.33L12 15.128zm1.796 7.23c-1 0-1.927-.332-2.712-.927l4.686-2.712c.285-.166.428-.404.428-.737v-6.898l1.974 1.142c.167.095.238.238.238.428v5.233c0 2.545-1.974 4.472-4.614 4.472zm-5.637-5.303l-4.544-2.617c-1.308-.761-2.188-2.378-2.188-3.948A4.482 4.482 0 014.21 6.327v5.423c0 .333.143.571.428.738l5.947 3.449-1.95 1.118a.432.432 0 01-.476 0zm-.262 3.9c-2.688 0-4.662-2.021-4.662-4.519 0-.19.024-.38.047-.57l4.686 2.71c.286.167.571.167.856 0l5.97-3.448v2.26c0 .19-.07.333-.237.428l-4.543 2.616c-.619.357-1.356.523-2.117.523zm5.899 2.83a5.947 5.947 0 005.827-4.756C22.287 18.339 24 15.84 24 13.296c0-1.665-.713-3.282-1.998-4.448.119-.5.19-.999.19-1.498 0-3.401-2.759-5.947-5.946-5.947-.642 0-1.26.095-1.88.31A5.962 5.962 0 0010.205 0a5.947 5.947 0 00-5.827 4.757C1.713 5.447 0 7.945 0 10.49c0 1.666.713 3.283 1.998 4.448-.119.5-.19 1-.19 1.499 0 3.401 2.759 5.946 5.946 5.946.642 0 1.26-.095 1.88-.309a5.96 5.96 0 004.162 1.713z\"></path></svg>"};
+// Render public messages only. Tool output and private reasoning stay out of chat.
+function conversationEntries(job,events){
+  const entries=[{id:'request',actor:'user',label:'작업 요청',text:job.request,at:job.created}];
+  const lastText=new Map();
+  for(const e of events){
+    const actor=e.actor||'host',scope=actor+':'+(e.phase||'')+':'+(e.subagent_id||'');
+    if(e.kind==='execution'){lastText.delete(scope);}
+    else if(e.kind==='review'&&e.review){
+      const r=e.review;
+      entries.push({...e,label:'독립 검토 · '+r.verdict,text:r.summary,review:r});
+    }else if(['message','result'].includes(e.kind)&&e.text){
+      if(actor==='host')continue;
+      // Review result is the same structured verdict already emitted as review.
+      if(e.kind==='result'&&e.phase?.endsWith('review'))continue;
+      if(e.kind==='result'&&lastText.get(scope)===e.text)continue;
+      lastText.set(scope,e.text);
+      entries.push({...e,label:(phaseNames[e.phase]||'진행 메시지')+(e.subagent_id?' · 하위 작업':''),text:e.text});
+    }else if(e.kind==='question')entries.push({...e,label:'사용자에게 질문',text:e.message});
+    else if(e.kind==='failure')entries.push({...e,actor:'host',label:'실행 실패',text:e.error});
+  }
+  return entries;
+}
+function chatAvatar(actor){
+  const avatar=node('span',undefined,'chat-avatar '+actor);
+  const icon=chatIcons[actor];
+  if(icon){const img=node('img');img.src='data:image/svg+xml,'+encodeURIComponent(icon);img.alt='';img.width=24;img.height=24;avatar.append(img);}
+  else avatar.textContent=actor==='user'?'나':'↔';
+  avatar.setAttribute('aria-hidden','true');return avatar;
+}
+function conversationModels(job,events){
+  const scopes=new Map(),labels=new Map();let current=null;
+  const describe=m=>modelLabel(m.actual||m.model,m.effort);
+  for(const e of events){
+    if(!['claude','codex'].includes(e.actor))continue;
+    const key=e.actor+':'+(e.phase||'')+':'+(e.subagent_id||'');
+    let m=scopes.get(key)||{...job.execution?.[e.actor]};
+    if(e.kind==='execution'){m={model:e.model,effort:e.effort};scopes.set(key,m);if(!e.subagent_id)current={key,actor:e.actor,phase:e.phase};}
+    if(e.kind==='session'||e.kind==='message'){
+      if(typeof e.model==='string'&&e.model)m.actual=e.model;
+      if(e.kind==='session'&&e.effort){m.effort=e.effort;m.effortObserved=true;}
+    }
+    if(e.kind==='review'&&Array.isArray(e.observed_models)){
+      const models=e.observed_models.filter(x=>typeof x==='string'&&x);if(models.length)m.actual=models.join(', ');
+    }
+    scopes.set(key,m);labels.set(String(e.id),describe(m));
+  }
+  return {labels,current:current&&current.phase===job.phase?`${names[current.actor]} · ${describe(scopes.get(current.key))}`:''};
+}
+function renderConversation({job,events}){
+  const models=conversationModels(job,events);
+  const feed=$('chat-feed'),reset=feed.dataset.job!==job.id;
+  const follow=reset||feed.scrollHeight-feed.scrollTop-feed.clientHeight<72;
+  if(reset){feed.replaceChildren();feed.dataset.job=job.id;}
+  const existing=new Set(Array.from(feed.children,e=>e.dataset.event));
+  let added=false;
+  for(const e of conversationEntries(job,events)){
+    if(existing.has(String(e.id)))continue;
+    const actor=['claude','codex','user'].includes(e.actor)?e.actor:'host';
+    const card=node('article',undefined,'chat-message '+actor);card.dataset.event=e.id;
+    const content=node('div',undefined,'chat-content'),meta=node('div',undefined,'chat-meta');
+    meta.append(node('strong',({user:'나',host:'Workbench',codex:'Codex · GPT',claude:'Claude'})[actor]),node('span',e.label));
+    if(models.labels.has(String(e.id)))meta.append(node('span',models.labels.get(String(e.id)),'chat-model'));
+    if(e.at){const time=node('time',new Date(e.at*1000).toLocaleTimeString('ko-KR',{hour:'2-digit',minute:'2-digit'}));time.dateTime=new Date(e.at*1000).toISOString();meta.append(time);}
+    const bubble=node('div',undefined,'chat-bubble');
+    if(e.kind==='failure'){
+      const details=node('details',undefined,'chat-failure');
+      details.append(node('summary','실행 실패 · 상세 내용 보기'),markdown(e.text||''));bubble.append(details);
+    }else bubble.append(markdown(e.text||''));
+    if(e.review){
+      for(const f of e.review.findings||[]){const finding=node('details');finding.append(node('summary',`${f.id} · ${f.severity} · ${f.path||''}`),markdown(f.evidence||''),markdown(f.fix||''));bubble.append(finding);}
+      const scope=node('details');scope.append(node('summary','확인 범위와 한계'));
+      for(const [key,label] of [['coverage','확인 범위'],['limitations','한계']]){scope.append(node('strong',label));for(const value of e.review[key]||[])scope.append(node('p',value));}bubble.append(scope);
+    }
+    content.append(meta,bubble);card.append(chatAvatar(actor),content);feed.append(card);added=true;
+  }
+  const active=['running','waiting'].includes(job.status)&&models.current;
+  $('chat-status').textContent=`${statusNames[job.status]||job.status} · ${phaseNames[job.phase]||job.phase||''}${active?' · '+models.current:''}`;
+  if(follow&&added)requestAnimationFrame(()=>{feed.scrollTop=feed.scrollHeight;});
+  if(follow)$('chat-latest').textContent='최신 메시지 ↓';
+  else if(added)$('chat-latest').textContent='새 메시지 · 아래로 ↓';
+}
+$('chat-latest').addEventListener('click',()=>{$('chat-feed').scrollTop=$('chat-feed').scrollHeight;$('chat-latest').textContent='최신 메시지 ↓';});
+$('chat-followup').addEventListener('click',()=>openFollowup('supplement'));
 let workflowKey='', workflowData=null;
 const paneState=new Map(), pageStarted=Date.now()/1000;
 function button(text,action,cls='secondary'){const b=node('button',text,cls);b.type='button';b.addEventListener('click',async()=>{b.disabled=true;try{await action();}catch(e){notice(e.message);}finally{b.disabled=false;}});return b;}
@@ -17,7 +101,6 @@ function compactTimeline(events){
     let built=false;const fill=()=>{if(!d.open||built)return;built=true;for(const e of g.items){const content=e.text||e.message||e.error||e.review?.summary;d.append(content?markdown(content):detailBox(e.name||e.kind,e.input??e.content??e.item??e.event??e));}};d.addEventListener('toggle',fill);fill();return d;}
   if(groups.length>10){const older=remembered(node('details',undefined,'event-group'),state.selected+':older');older.append(node('summary',`이전 기록 ${groups.length-10}묶음 보기`));let built=false;const fill=()=>{if(older.open&&!built){built=true;for(const g of groups.slice(0,-10))older.append(renderGroup(g));}};older.addEventListener('toggle',fill);fill();target.append(older);}
   for(const g of groups.slice(-10))target.append(renderGroup(g));
-  if(!groups.length)target.append(node('p','실제 작업 기록이 생기면 여기에 묶어서 표시됩니다.','quiet'));
 }
 async function refreshWorkflow(force=false){
   if(!state.detail)return;const job=state.detail.job,jid=job.id,key=jid+':'+job.updated+':'+(state.detail.events.at(-1)?.id||0);
@@ -26,7 +109,6 @@ async function refreshWorkflow(force=false){
 }
 function renderFlow(data){const target=$('workflow-summary');target.replaceChildren();target.append(node('h2','작업 흐름'));if(data.parent)target.append(button('이전 작업으로',()=>selectJob(data.parent)));
   for(const child of data.children){target.append(button(`${{fix:'수정',supplement:'보완 검토',recheck:'재검수',science:'Science → Claude 종합 → Codex 검토'}[child.kind]||'후속'} · ${statusNames[child.status]} · ${child.title}`,()=>selectJob(child.id),'flow-link'));}
-  if(!data.parent&&!data.children.length)target.append(node('p','후속 검토·수정·재검수를 원 작업과 연결합니다.','quiet'));
   const actions=node('div',undefined,'workflow-actions');for(const [kind,label] of [['fix','수용한 지적 반영'],['supplement','보완 검토'],['recheck','독립 재검수']])actions.append(button(label,()=>openFollowup(kind)));
   actions.append(button('Claude Science 연결',openScience));target.append(actions,node('p','후속 작업의 완료가 원 검토의 승인을 뜻하지 않습니다. 각 판정과 확인 범위를 따로 보존합니다.','quiet'));
 }
@@ -70,7 +152,15 @@ $('load-changes').addEventListener('click',()=>loadChanges().catch(e=>notice(e.m
 function openScience(){
   const jid=state.selected,job=state.detail.job,dialog=node('dialog');dialog.setAttribute('aria-label','Claude Science 연결');
   const form=node('div');dialog.append(form);form.append(node('h2','Claude Science 연결'),node('p','MCP 커넥터를 연결하면 요청 읽기·결과 반환이 자동화됩니다. Science에서 작업 시작은 직접 요청하세요. 복사·붙여넣기도 사용할 수 있습니다.','quiet'));
-  const setupBox=node('div');form.append(button('MCP 연결 설정 보기',async()=>{const cfg=await api('/api/science-mcp/setup',{});setupBox.replaceChildren(node('p','Science 설정 → Connectors → Add connector → Local command. 아래 값을 입력하세요. 환경변수에는 제한된 전달용 키가 포함됩니다. 외부에 공유하지 마세요.','quiet'));for(const [label,value] of [['Name',cfg.name],['Command',cfg.command],['Arguments (JSON)',JSON.stringify(cfg.args)],['Environment (JSON)',JSON.stringify(cfg.env,null,2)]]){const field=node('textarea');field.readOnly=true;field.rows=label.startsWith('Environment')?4:2;field.value=value;field.setAttribute('aria-label',label);setupBox.append(node('p',label),field,button(label+' 복사',()=>navigator.clipboard.writeText(value)));}setupBox.append(node('p','Science 샌드박스에서 프로그램·파일 또는 로컬 연결 허용이 필요할 수 있습니다. 권한 요청은 직접 확인하세요.','quiet'));}),setupBox);
+  const setupBox=node('div');form.append(button('MCP 연결 설정 보기',async()=>{
+    const cfg=await api('/api/science-mcp/setup',{}),s=cfg.science;
+    setupBox.replaceChildren(node('p','Science의 Python으로 실행하며 전용 로컬 폴더로 요청·결과를 교환합니다. 먼저 아래 경로 권한을 직접 설정한 뒤 Science를 재시작하세요.','quiet'));
+    if(!s.runtime_available)setupBox.append(node('p','Science 실행 환경을 찾지 못했습니다. Science 설치·초기화를 먼저 완료하세요.','form-error'));
+    for(const [label,value] of [['Name',cfg.name],['Command line',s.command_line],['Environment variables (KEY=value per line)',s.environment],['config.toml · 경로 허용',s.sandbox_config]]){
+      const field=node('textarea');field.readOnly=true;field.rows=label.startsWith('config')?4:2;field.value=value;field.setAttribute('aria-label',label);setupBox.append(node('p',label),field,button(label+' 복사',()=>navigator.clipboard.writeText(value)));
+    }
+    setupBox.append(node('p','~/.claude-science/config.toml에 적용합니다. 기존 [sandbox]와 경로 목록이 있으면 항목을 합치고 중복 표를 만들지 마세요. 읽기는 커넥터 전용 폴더 1개, 쓰기는 전달 폴더 1개만 허용합니다. 연구 원본·앱 전체 폴더는 넣지 마세요.','quiet'),node('p','Science 설정 → Connectors → Add connector → Local command에 위 값을 입력하세요. 연결 키는 외부에 공유하지 마세요. 도구 승인은 직접 확인하며, 등록 성공과 실제 결과 전달 성공은 별개입니다.','quiet'));
+  }),setupBox);
   const input=node('textarea');input.rows=3;input.maxLength=8000;input.placeholder='Science에 맡길 추가 분석';input.setAttribute('aria-label','Science 추가 요청');form.append(input);
   form.append(button('요청 준비',async()=>{const r=await api(`/api/jobs/${jid}/science`,{action:'prepare',request:input.value});renderItem(r.handoff);await refresh();}));
   const status=node('p','Science 상태 확인 중…','quiet');status.setAttribute('role','status');
