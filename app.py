@@ -21,6 +21,8 @@ import uuid
 import webbrowser
 
 from processes import Job
+import workflows
+from workflows import canonical, overlaps
 from providers import cli_path, installed_runner, redact, execution_settings
 
 ROOT = Path(__file__).resolve().parent
@@ -35,17 +37,6 @@ class Stopped(Exception):
 
 class ReviewBlocked(Exception):
     pass
-
-
-def canonical(path):
-    return os.path.normcase(os.path.realpath(path))
-
-
-def overlaps(a, b):
-    try:
-        return os.path.commonpath([canonical(a), canonical(b)]) in (canonical(a), canonical(b))
-    except ValueError:
-        return False
 
 
 def git(root, *args, required=True):
@@ -316,7 +307,7 @@ class Manager:
         with self.cv:
             return [dict(job) for job in sorted(self.jobs.values(), key=lambda j: j['created'], reverse=True)]
 
-    def create(self, values):
+    def create(self, values, lineage=None):
         request = values.get('request')
         if not isinstance(request, str) or not request.strip() or len(request) > 16000:
             raise ValueError('요청을 1~16,000자로 입력하세요.')
@@ -327,7 +318,8 @@ class Manager:
             raise ValueError('프로젝트 경로와 원본 편집 설정을 확인하세요.')
         project, domain = project_domain(values['project'])
         required = values.get('required_files', [])
-        if (not isinstance(required, list) or len(required) > 100 or
+        required_limit = 102 if lineage and lineage.get('followup_kind') == 'science' else 100
+        if (not isinstance(required, list) or len(required) > required_limit or
                 any(not isinstance(p, str) or not p or len(p) > 4096 or '\x00' in p or not Path(p).is_absolute() for p in required)):
             raise ValueError('검토 필수 파일은 절대 경로로 최대 100개까지 입력하세요.')
         kind, lead, review = route(kind, request, lead, review)
@@ -339,6 +331,9 @@ class Manager:
             'created': now, 'updated': now, 'session_id': None, 'plan': '', 'result': '', 'error': None,
             'plan_approved': False, 'work_done': False, 'resuming': False}
         job['execution'] = execution
+        job['limits'] = workflows.limits(values.get('limits'))
+        if lineage:
+            job.update(lineage)
         with self.cv:
             self.jobs[job['id']] = job
             self.store.save(job)
@@ -412,6 +407,8 @@ class Manager:
         paused_at = time.monotonic()
         self.store.question(jid, event)
         with self.cv:
+            if jid in self.workers:
+                self.workers[jid]['paused_at'] = paused_at
             self.compute.discard(jid)
             self.update(job, status='waiting')
             while True:
@@ -424,6 +421,7 @@ class Manager:
                     self.compute.add(jid)
                     if jid in self.workers:
                         self.workers[jid]['started'] += time.monotonic() - paused_at
+                        self.workers[jid].pop('paused_at', None)
                         self.workers[jid]['last_output'] = time.monotonic()
                     self.update(job, status='running')
                     break
@@ -434,6 +432,13 @@ class Manager:
     def stage(self, job, phase, prompt='', **extra):
         jid = job['id']
         self.interrupted(jid)
+        cap = job.get('limits', {})
+        if cap.get('calls') and job.get('stage_calls', 0) >= cap['calls']:
+            raise ReviewBlocked('설정한 단계 호출 한도에 도달했습니다. 한도를 조정하거나 후속 작업으로 이어가세요.')
+        if cap.get('minutes') and job.get('active_seconds', 0) >= cap['minutes'] * 60:
+            raise ReviewBlocked('설정한 실행 시간 한도에 도달했습니다.')
+        job['stage_calls'] = job.get('stage_calls', 0) + 1
+        self.store.save(job)
         self.update(job, status='running', phase=phase)
         actor = extra.pop('provider', job['lead'])
         folder = self.data / 'runs' / jid
@@ -483,6 +488,7 @@ class Manager:
                     stderr.write(line)
                     continue
                 event['actor'] = event.get('provider', actor) if event.get('subagent_id') else actor
+                event['phase'] = phase
                 self.store.event(jid, event)
                 if event['kind'] == 'question':
                     self.human(job, event, proc)
@@ -519,7 +525,11 @@ class Manager:
                 if cleaned:
                     containment.close()
                     with self.cv:
-                        self.workers.pop(jid, None)
+                        finished = self.workers.pop(jid, None)
+                        if finished:
+                            elapsed = (finished.get('paused_at') or time.monotonic()) - finished['started']
+                            job['active_seconds'] = job.get('active_seconds', 0) + max(0, elapsed)
+                            self.store.save(job)
 
     def inspect(self, job, plan, before, after, name):
         folder = self.data / 'runs' / job['id']
@@ -566,6 +576,7 @@ class Manager:
 
     def observe(self, job, before, after, artifacts):
         paths = delta(before, after)
+        (artifacts.parent / 'observed-manifest.json').write_text(json.dumps({'baseline': before, 'current': after}, ensure_ascii=False), encoding='utf-8')
         (artifacts / 'changes.json').write_text(json.dumps({'observed_interval_changes': paths,
             'limitations': before['limitations'] + after['limitations'],
             'attribution': 'Observed changes during the interval; not proof of exclusive app authorship.'}, ensure_ascii=False, indent=2), encoding='utf-8')
@@ -738,9 +749,15 @@ class Manager:
 
     def check_timeouts(self, now):
         with self.cv:
+            budget_hits = [jid for jid, worker in self.workers.items()
+                if self.jobs[jid]['status'] not in TERMINAL | {'waiting', 'stopping'}
+                and self.jobs[jid].get('limits', {}).get('minutes')
+                and self.jobs[jid].get('active_seconds', 0) + now - worker['started'] >= self.jobs[jid]['limits']['minutes'] * 60]
             overdue = [(jid, worker['seen_output']) for jid, worker in self.workers.items()
                 if self.jobs[jid]['status'] not in TERMINAL | {'waiting', 'stopping'}
                 and now - worker['last_output'] > (1800 if worker['seen_output'] else 300)]
+        for jid in budget_hits:
+            self.stop(jid, reason='설정한 실행 시간 한도에 도달해 중단했습니다. 기존 변경은 보존했습니다.')
         for jid, initialized in overdue:
             reason = '30분간 작업자 출력이 없어 중단했습니다.' if initialized else '5분 안에 작업자가 시작 출력을 보내지 않아 중단했습니다.'
             self.store.event(jid, {'kind': 'diagnostic', 'text': reason})
@@ -800,7 +817,7 @@ class Handler(BaseHTTPRequestHandler):
             self.boundary(auth=path.startswith('/api/') and path != '/api/health')
             if path == '/api/health':
                 return self.reply({'app': 'claudex-workbench', 'version': '0.1.0'})
-            if path in ('/', '/app.js', '/style.css'):
+            if path in ('/', '/app.js', '/workflow.js', '/style.css', '/glass.js', '/liquidglass.js'):
                 filename = 'index.html' if path == '/' else path[1:]
                 data = (ROOT / 'static' / filename).read_bytes()
                 self.headers_out(200, mimetypes.guess_type(filename)[0] or 'text/plain', len(data))
@@ -808,6 +825,16 @@ class Handler(BaseHTTPRequestHandler):
             elif path == '/api/jobs':
                 self.reply({'jobs': self.manager.public_jobs(), 'questions': self.manager.store.questions(), 'limit': self.manager.limit,
                     'providers': {p: bool(cli_path(p)) for p in ('claude', 'codex')}})
+            elif re.fullmatch(r'/api/jobs/[a-f0-9]{32}/(workflow|changes|evidence)', path):
+                _, _, _, jid, action = path.split('/')
+                job = self.manager.jobs[jid]
+                if action == 'changes':
+                    self.reply(workflows.changes(self.manager, jid, parse_qs(url.query).get('path', [None])[0]))
+                elif action == 'evidence':
+                    self.reply(workflows.evidence(self.manager, jid))
+                else:
+                    self.reply({'findings': workflows.findings(self.manager, jid), 'usage': workflows.usage(self.manager, jid),
+                        'parent': job.get('parent_id'), 'children': [{'id': j['id'], 'title': j['title'], 'status': j['status'], 'kind': j.get('followup_kind'), 'accepted_findings': j.get('accepted_findings', [])} for j in self.manager.public_jobs() if j.get('parent_id') == jid]})
             elif re.fullmatch(r'/api/jobs/[a-f0-9]{32}', path):
                 jid = path.rsplit('/', 1)[-1]
                 job = self.manager.jobs[jid]
@@ -873,6 +900,23 @@ class Handler(BaseHTTPRequestHandler):
                     self.manager.limit = limit
                     self.manager.cv.notify_all()
                 self.reply({'limit': limit})
+            elif re.fullmatch(r'/api/jobs/[a-f0-9]{32}/(decision|followup|restore|limits|science)', path):
+                _, _, _, jid, action = path.split('/')
+                if action == 'science':
+                    result = workflows.science(self.manager, jid, values)
+                elif action == 'decision':
+                    result = workflows.decide(self.manager, jid, values)
+                elif action == 'followup':
+                    result = workflows.followup(self.manager, jid, values)
+                elif action == 'restore':
+                    result = workflows.restore(self.manager, jid, values)
+                else:
+                    with self.manager.cv:
+                        job = self.manager.jobs[jid]
+                        job['limits'] = workflows.limits(values)
+                        self.manager.store.save(job)
+                        result = {'ok': True}
+                self.reply(result)
             elif re.fullmatch(r'/api/jobs/[a-f0-9]{32}/(stop|resume|extend-review|answer)', path):
                 _, _, _, jid, action = path.split('/')
                 if jid not in self.manager.jobs:

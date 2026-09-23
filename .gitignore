@@ -6,6 +6,7 @@
 !/README.md
 !/VERIFICATION.md
 !/app.py
+!/workflows.py
 !/providers.py
 !/preflight.py
 !/processes.py
@@ -14,11 +15,16 @@
 !/static/
 /static/*
 !/static/app.js
+!/static/workflow.js
 !/static/index.html
 !/static/style.css
+!/static/glass.js
+!/static/liquidglass.js
+!/static/THIRD-PARTY.txt
 !/tests/
 /tests/*
 !/tests/test_app.py
+!/tests/test_workflows.py
 !/tests/test_regressions.py
 !/tests/test_process_failures.py
 !/tests/test_preflight_recovery.py
