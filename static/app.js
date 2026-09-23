@@ -40,9 +40,9 @@ function readExecution(){
 }
 function setupModelPickers(){
   const pickers=[];
-  for(const provider of ['claude','codex']){
-    const input=$(provider+'-model'),wrapper=input.parentElement,menu=node('div',undefined,'model-options');
-    menu.id=provider+'-options';menu.hidden=true;menu.setAttribute('role','group');menu.setAttribute('aria-label',names[provider]+' 모델 후보');
+  for(const [provider,id] of [['claude','claude-model'],['codex','codex-model'],['claude','edit-claude-model'],['codex','edit-codex-model']]){
+    const input=$(id),wrapper=input.parentElement,menu=node('div',undefined,'model-options');
+    menu.id=id+'-options';menu.hidden=true;menu.setAttribute('role','group');menu.setAttribute('aria-label',names[provider]+' 모델 후보');
     input.setAttribute('aria-controls',menu.id);
     for(const option of $(provider+'-models').options){
       const button=node('button',option.value);button.type='button';

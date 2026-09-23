@@ -23,6 +23,7 @@ import webbrowser
 from processes import Job
 import workflows
 import science_mcp
+from account_usage import UsageCache
 from workflows import canonical, overlaps
 from providers import cli_path, installed_runner, redact, execution_settings
 
@@ -264,6 +265,7 @@ class Manager:
         self.domains, self.compute, self.workers = {}, set(), {}
         self.cancelled = set()
         self.closing = False
+        self.account_usage = UsageCache(self.data / 'usage-probe')
         self.token = secrets.token_urlsafe(32)
         self.store.secrets.add(self.token)
         self.nonce = None
@@ -832,6 +834,8 @@ class Handler(BaseHTTPRequestHandler):
             elif path == '/api/jobs':
                 self.reply({'jobs': self.manager.public_jobs(), 'questions': self.manager.store.questions(), 'limit': self.manager.limit,
                     'providers': {p: bool(cli_path(p)) for p in ('claude', 'codex')}})
+            elif path == '/api/account-usage':
+                self.reply(self.manager.account_usage.read())
             elif re.fullmatch(r'/api/jobs/[a-f0-9]{32}/(workflow|changes|evidence|conversation)', path):
                 _, _, _, jid, action = path.split('/')
                 job = self.manager.jobs[jid]
@@ -916,9 +920,11 @@ class Handler(BaseHTTPRequestHandler):
                     self.manager.limit = limit
                     self.manager.cv.notify_all()
                 self.reply({'limit': limit})
-            elif re.fullmatch(r'/api/jobs/[a-f0-9]{32}/(decision|followup|restore|limits|science|message)', path):
+            elif re.fullmatch(r'/api/jobs/[a-f0-9]{32}/(decision|followup|restore|limits|science|message|models)', path):
                 _, _, _, jid, action = path.split('/')
-                if action == 'message':
+                if action == 'models':
+                    result = workflows.set_models(self.manager, jid, values)
+                elif action == 'message':
                     result = workflows.chat_message(self.manager, jid, values)
                 elif action == 'science':
                     result = workflows.science(self.manager, jid, values)

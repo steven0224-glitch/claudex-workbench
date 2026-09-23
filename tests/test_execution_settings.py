@@ -9,6 +9,8 @@ from unittest.mock import AsyncMock, Mock, patch
 
 import test_app
 import providers
+import workflows
+import account_usage
 
 
 SELECTION = {'claude': {'model': 'claude-example[1m]', 'effort': 'high'},
@@ -19,6 +21,59 @@ class ExecutionTests(unittest.TestCase):
     setUp = test_app.WorkbenchTests.setUp
     tearDown = test_app.WorkbenchTests.tearDown
     create = test_app.WorkbenchTests.create
+
+    def test_account_quota_normalization_missing_is_not_zero(self):
+        values=account_usage.normalize_claude({'rate_limits':{'five_hour':{'utilization':23},
+            'seven_day':{'utilization':0},'model_scoped':[{'display_name':'Fable','utilization':42}]}})
+        self.assertEqual([w['remaining'] for w in values['windows']],[77,100,58])
+        fallback=account_usage.normalize_claude({'rate_limits':{'limits':[{'kind':'weekly_scoped','percent':10,'scope':{'model':{'display_name':'Fable'}}}]}})
+        self.assertEqual(fallback['windows'][2]['remaining'],90)
+        values=account_usage.normalize_codex({'rateLimitsByLimitId':{'codex':{'primary':{'usedPercent':93,'windowDurationMins':10080}}}})
+        self.assertEqual({w['label']:w['remaining'] for w in values['windows']},{'주간':7,'5시간':None})
+        for value in (None,{}, {'usedPercent':True}, {'usedPercent':float('nan')}):
+            self.assertIsNone(account_usage.window('test',value,'usedPercent','resetsAt')['remaining'])
+        cache=account_usage.UsageCache(self.root/'usage')
+        with patch.object(cache,'collect',new=AsyncMock(return_value={'checked_at':__import__('time').time()})) as collect:
+            cache.read();cache.read();self.assertEqual(collect.await_count,1)
+
+    def test_model_update_applies_to_active_and_waiting_not_history(self):
+        original=self.create(execution=SELECTION)
+        parent=self.manager.jobs[original['id']];parent['status']='running'
+        child=workflows.chat_message(self.manager,parent['id'],{'text':'Synthetic followup','message_id':'e'*32})
+        change={'claude':{'model':'sonnet','effort':'low'},'codex':{'model':'astra','effort':'medium'}}
+        workflows.set_models(self.manager,parent['id'],change)
+        for jid in (parent['id'],child['id']):
+            job=self.manager.jobs[jid]
+            self.assertEqual(job['execution']['codex']['model'],'gpt-6-astra')
+            self.assertEqual(job['execution']['claude']['effort'],'low')
+            self.assertTrue(job['execution']['subagents'])
+            self.assertEqual(job['allow_edit'],parent['allow_edit'])
+        parent['status']='completed'
+        workflows.set_models(self.manager,child['id'],{'claude':{'model':'fable','effort':'high'},'codex':change['codex']})
+        self.assertEqual(parent['execution']['claude']['model'],'sonnet')
+        with self.assertRaises(ValueError):
+            workflows.set_models(self.manager,child['id'],dict(change,allow_edit=True))
+        with self.assertRaises(ValueError):
+            workflows.set_models(self.manager,child['id'],{'claude':{'model':'--unsafe'},'codex':{}})
+
+    def test_usage_timeout_during_cleanup_closes_containment_first(self):
+        async def scenario():
+            process=Mock(pid=123,returncode=None)
+            process.stdin.drain=AsyncMock()
+            process.stdout.readline=AsyncMock(side_effect=[
+                b'{"type":"control_response","response":{"request_id":"1","subtype":"success","response":{}}}\n',
+                b'{"type":"control_response","response":{"request_id":"2","subtype":"success","response":{}}}\n'])
+            async def wait_forever():
+                await asyncio.Event().wait()
+            process.wait=wait_forever
+            containment=Mock()
+            with patch('account_usage.Job',return_value=containment), patch('account_usage.asyncio.create_subprocess_exec',new=AsyncMock(return_value=process)):
+                with self.assertRaises(asyncio.TimeoutError):
+                    await asyncio.wait_for(account_usage.read_cli(self.root,['synthetic-cli'],claude=True),.02)
+            containment.assign.assert_called_once_with(123)
+            containment.close.assert_called_once()
+            process.kill.assert_called_once()
+        asyncio.run(scenario())
 
     def config(self, **extra):
         return {'provider': 'codex', 'project': str(self.project), 'kind': 'code',

@@ -87,6 +87,29 @@ def chat_message(manager, jid, values):
                 'require_parent_success': parent['status'] not in TERMINAL})
 
 
+def set_models(manager, jid, values):
+    from providers import execution_settings
+    if not isinstance(values, dict) or set(values) != {'claude', 'codex'}:
+        raise ValueError('Claude와 Codex의 모델·노력 설정만 변경할 수 있습니다.')
+    selected = execution_settings(values)
+    aliases = {'astra': 'gpt-6-astra', 'sol': 'gpt-5.6-sol', 'terra': 'gpt-5.6-terra', 'luna': 'gpt-5.6-luna'}
+    model = selected['codex']['model']
+    selected['codex']['model'] = aliases.get(model.lower(), model)
+    with manager.cv:
+        jobs = conversation_jobs(manager, jid)
+        targets = [j for j in jobs if j['status'] not in TERMINAL or j['id'] == jobs[-1]['id']]
+        for snapshot in targets:
+            job = manager.jobs[snapshot['id']]
+            settings = execution_settings(job.get('execution'))
+            settings.update(claude=dict(selected['claude']), codex=dict(selected['codex']))
+            job['execution'] = settings
+            manager.store.save(job)
+            manager.store.event(job['id'], {'kind': 'model_settings', 'actor': 'host',
+                'text': '모델 설정 변경 · 다음 단계부터 적용', 'execution': settings})
+        manager.cv.notify_all()
+        return {'ok': True, 'execution': settings, 'jobs': [j['id'] for j in targets]}
+
+
 def canonical(path):
     return os.path.normcase(os.path.realpath(path))
 

@@ -117,3 +117,8 @@ A subsequent live synthetic roundtrip completed: Science loaded the local connec
 ### Direct conversation requests and joined Science history
 
 The offline suite passed 84 tests. Focused workflow checks cover idempotent message submission, changed-payload rejection, inherited read-only/model settings, ordered dependency acquisition, failure blocking, lineage isolation, and Science report hash changes. Headless Chrome checks cover the composer and retry ID, joined chronological Science/Claude/Codex messages, stable message DOM, state updates, expandable panels, and mobile overflow. A separate replay rendered the previously persisted synthetic Science report, Claude synthesis and Codex approval together, without additional model calls. An independent review reproduced and then verified fixes for stale Science cards after integrity failure and loss of a draft edited during submission. Runtime records, replay inputs and screenshots remain local and excluded from Git.
+
+
+### Composer model controls and account usage
+
+The offline suite passed 87 tests, including settings inheritance and permission preservation, absent quota values, cache reuse, and timeout during subprocess cleanup. Headless Chrome verified model candidate selection, effort updates, request payloads, quota bars, unavailable windows and mobile width. Live read-only control requests through the installed Claude and Codex CLIs returned account quotas without starting model turns. Both probe process trees use Windows Job containment; no credential files are read and only normalized quota fields reach the browser. An independent check confirmed the cancellation cleanup correction.

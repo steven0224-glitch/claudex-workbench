@@ -8,6 +8,7 @@
 !/app.py
 !/workflows.py
 !/science_mcp.py
+!/account_usage.py
 !/providers.py
 !/preflight.py
 !/processes.py

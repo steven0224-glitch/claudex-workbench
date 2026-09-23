@@ -103,12 +103,53 @@ function renderConversation(detail){
   $('chat-status').textContent=`${statusNames[shown.status]||shown.status} · ${phaseNames[shown.phase]||shown.phase||''}${active?' · '+models.current:''}`;
   $('chat-input').placeholder=['running','waiting','queued'].includes(joined.latest.status)?'추가 요청 · 현재 작업이 끝난 뒤 실행':'추가 요청을 입력하세요';
   $('chat-permission').textContent=joined.latest.allow_edit?'원본 편집 허용':'원본 편집 안 함';
+  refreshAccountUsage();
   if(follow&&added)requestAnimationFrame(()=>{feed.scrollTop=feed.scrollHeight;});
   if(follow)$('chat-latest').textContent='최신 메시지 ↓';
   else if(added)$('chat-latest').textContent='새 메시지 · 아래로 ↓';
 }
 $('chat-latest').addEventListener('click',()=>{$('chat-feed').scrollTop=$('chat-feed').scrollHeight;$('chat-latest').textContent='최신 메시지 ↓';});
 $('chat-followup').addEventListener('click',()=>openFollowup('supplement'));
+let accountUsage=null,usageFetching=false,usageAttempt=0;
+async function refreshAccountUsage(force=false){
+  if(usageFetching||(!force&&Date.now()-usageAttempt<120000)||document.hidden)return;
+  usageFetching=true;usageAttempt=Date.now();$('refresh-account-usage').disabled=true;
+  if(!accountUsage)$('account-usage-strip').textContent='사용량 조회 중…';
+  try{accountUsage=await api('/api/account-usage');renderAccountUsage();}
+  catch{$('account-usage-strip').textContent='사용량 조회 불가';$('account-usage-at').textContent='조회하지 못했습니다. 다시 시도하세요.';}
+  finally{usageFetching=false;$('refresh-account-usage').disabled=false;}
+}
+function renderAccountUsage(){
+  const strip=$('account-usage-strip'),detail=$('account-usage-detail');strip.replaceChildren();detail.replaceChildren();
+  for(const provider of ['claude','codex']){
+    const data=accountUsage[provider]||{},group=node('section'),rows=data.windows||[];group.append(node('h4',names[provider]));
+    const summary=rows.map(w=>`${w.label} ${w.remaining==null?'—':w.remaining+'%'}`).join(' · ');
+    const compact=node('span',names[provider]+' '+(summary||'조회 불가'));compact.title='계정 사용 한도 잔여량 · 미제공 항목은 —';strip.append(compact);
+    if(data.error)group.append(node('p',data.error,'quiet'));
+    for(const w of rows){const row=node('div',undefined,'quota-row'),label=node('div',`${w.label} · ${w.remaining==null?'미제공':w.remaining+'% 남음'}`);row.append(label);
+      if(w.remaining!=null){const meter=node('meter');meter.min=0;meter.max=100;meter.value=w.remaining;meter.setAttribute('aria-label',names[provider]+' '+w.label+' 잔여량');row.append(meter);}
+      if(w.resets_at){const date=new Date(typeof w.resets_at==='number'?w.resets_at*1000:w.resets_at);if(!isNaN(date.getTime()))row.append(node('small','초기화 '+date.toLocaleString('ko-KR')));}
+      group.append(row);
+    }detail.append(group);
+  }
+  $('account-usage-at').textContent='조회 '+new Date(accountUsage.checked_at*1000).toLocaleTimeString('ko-KR')+' · 계정 전체 사용 한도 · 최대 1분 캐시';
+}
+$('chat-models').addEventListener('click',()=>{
+  const job=joinedConversation(state.detail).latest,settings=job.execution||{};
+  $('model-dialog').dataset.job=job.id;
+  for(const p of ['claude','codex']){$('edit-'+p+'-model').value=settings[p]?.model||'';$('edit-'+p+'-effort').value=settings[p]?.effort||'';}
+  $('model-error').textContent='';$('model-dialog').showModal();refreshAccountUsage();
+});
+$('close-model-dialog').addEventListener('click',()=>$('model-dialog').close());
+$('refresh-account-usage').addEventListener('click',()=>refreshAccountUsage(true));
+setInterval(()=>{if(state.token)refreshAccountUsage();},120000);
+document.addEventListener('visibilitychange',()=>{if(state.token&&!document.hidden)refreshAccountUsage();});
+$('model-form').addEventListener('submit',async e=>{
+  e.preventDefault();$('save-models').disabled=true;$('model-error').textContent='';
+  const values={};for(const p of ['claude','codex'])values[p]={model:$('edit-'+p+'-model').value.trim(),effort:$('edit-'+p+'-effort').value};
+  try{await api(`/api/jobs/${$('model-dialog').dataset.job}/models`,values);$('model-dialog').close();$('chat-send-status').textContent='모델 설정 저장 · 다음 단계부터 적용';await refresh();}
+  catch(error){$('model-error').textContent=error.message;}finally{$('save-models').disabled=false;}
+});
 let pendingChat=null;
 $('chat-input').addEventListener('input',()=>{if(state.selected)state.drafts['chat:'+state.selected]=$('chat-input').value;});
 $('chat-input').addEventListener('keydown',e=>{if(e.key==='Enter'&&(e.ctrlKey||e.metaKey)&&!e.isComposing){e.preventDefault();$('chat-form').requestSubmit();}});
