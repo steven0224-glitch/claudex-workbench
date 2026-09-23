@@ -319,7 +319,7 @@ class Manager:
             raise ValueError('프로젝트 경로와 원본 편집 설정을 확인하세요.')
         project, domain = project_domain(values['project'])
         required = values.get('required_files', [])
-        required_limit = 102 if lineage and lineage.get('followup_kind') == 'science' else 100
+        required_limit = 102 if lineage and lineage.get('followup_kind') in ('science', 'chat') else 100
         if (not isinstance(required, list) or len(required) > required_limit or
                 any(not isinstance(p, str) or not p or len(p) > 4096 or '\x00' in p or not Path(p).is_absolute() for p in required)):
             raise ValueError('검토 필수 파일은 절대 경로로 최대 100개까지 입력하세요.')
@@ -396,8 +396,14 @@ class Manager:
 
     def acquire(self, job):
         with self.cv:
-            while len(self.compute) >= self.limit or any(overlaps(job['domain'], domain) for domain in self.domains.values()):
+            while True:
                 self.interrupted(job['id'])
+                parent = self.jobs.get(job.get('depends_on'))
+                waiting = parent and (parent['status'] not in TERMINAL or parent['id'] in self.domains)
+                if parent and not waiting and job.get('require_parent_success') and parent['status'] != 'completed' and not job.get('resuming'):
+                    raise ReviewBlocked('이전 작업이 완료되지 않았습니다. 원인을 확인한 뒤 이어서 실행하세요.')
+                if not waiting and len(self.compute) < self.limit and not any(overlaps(job['domain'], domain) for domain in self.domains.values()):
+                    break
                 self.cv.wait(.2)
             self.interrupted(job['id'])
             self.domains[job['id']] = job['domain']
@@ -826,10 +832,12 @@ class Handler(BaseHTTPRequestHandler):
             elif path == '/api/jobs':
                 self.reply({'jobs': self.manager.public_jobs(), 'questions': self.manager.store.questions(), 'limit': self.manager.limit,
                     'providers': {p: bool(cli_path(p)) for p in ('claude', 'codex')}})
-            elif re.fullmatch(r'/api/jobs/[a-f0-9]{32}/(workflow|changes|evidence)', path):
+            elif re.fullmatch(r'/api/jobs/[a-f0-9]{32}/(workflow|changes|evidence|conversation)', path):
                 _, _, _, jid, action = path.split('/')
                 job = self.manager.jobs[jid]
-                if action == 'changes':
+                if action == 'conversation':
+                    self.reply(workflows.conversation(self.manager, jid))
+                elif action == 'changes':
                     self.reply(workflows.changes(self.manager, jid, parse_qs(url.query).get('path', [None])[0]))
                 elif action == 'evidence':
                     self.reply(workflows.evidence(self.manager, jid))
@@ -908,9 +916,11 @@ class Handler(BaseHTTPRequestHandler):
                     self.manager.limit = limit
                     self.manager.cv.notify_all()
                 self.reply({'limit': limit})
-            elif re.fullmatch(r'/api/jobs/[a-f0-9]{32}/(decision|followup|restore|limits|science)', path):
+            elif re.fullmatch(r'/api/jobs/[a-f0-9]{32}/(decision|followup|restore|limits|science|message)', path):
                 _, _, _, jid, action = path.split('/')
-                if action == 'science':
+                if action == 'message':
+                    result = workflows.chat_message(self.manager, jid, values)
+                elif action == 'science':
                     result = workflows.science(self.manager, jid, values)
                 elif action == 'decision':
                     result = workflows.decide(self.manager, jid, values)

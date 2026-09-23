@@ -14,6 +14,51 @@ import workflows
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_chat_messages_deduplicate_chain_and_preserve_permissions(self):
+        self.job.update(status='running', phase='work', execution={'claude': {'model': 'fable', 'effort': 'medium'}})
+        first = workflows.chat_message(self.manager, self.jid, {'text':'Check the next calculation', 'message_id':'a'*32})
+        retry = workflows.chat_message(self.manager, self.jid, {'text':'Check the next calculation', 'message_id':'a'*32})
+        self.assertEqual(first['id'], retry['id'])
+        second = workflows.chat_message(self.manager, self.jid, {'text':'Summarize the limitations', 'message_id':'b'*32})
+        self.assertEqual(second['depends_on'], first['id'])
+        self.assertEqual(first['depends_on'], self.jid)
+        self.assertTrue(first['require_parent_success'])
+        self.assertFalse(first['allow_edit'])
+        self.assertEqual(first['execution']['claude']['model'], 'fable')
+        with self.assertRaises(ValueError):
+            workflows.chat_message(self.manager, self.jid, {'text':'Changed content', 'message_id':'a'*32})
+        with self.assertRaises(ValueError):
+            workflows.chat_message(self.manager, self.jid, {'text':'  ', 'message_id':'c'*32})
+        self.job['status']='failed'
+        with self.assertRaises(ReviewBlocked):
+            self.manager.acquire(self.manager.jobs[first['id']])
+        self.assertNotIn(first['id'], self.manager.domains)
+        self.job['status']='running'
+        def finish_parent(_):
+            self.assertNotIn(first['id'], self.manager.domains)
+            self.job['status']='completed'
+        with patch.object(self.manager.cv, 'wait', side_effect=finish_parent) as wait:
+            self.manager.acquire(self.manager.jobs[first['id']])
+            wait.assert_called_once()
+        self.assertIn(first['id'], self.manager.domains)
+
+    def test_conversation_includes_science_and_children_but_not_other_projects(self):
+        sid=workflows.science(self.manager,self.jid,{'action':'prepare'})['handoff']['id']
+        workflows.science(self.manager,self.jid,{'action':'return','id':sid,'text':'Synthetic science result'})
+        child=workflows.science(self.manager,self.jid,{'action':'continue','id':sid})['child_id']
+        unrelated=self.manager.create({'request':'Unrelated private request','project':str(self.project),'kind':'document'})
+        self.manager.store.event(child,{'kind':'message','actor':'claude','text':'Synthetic synthesis'})
+        self.manager.store.event(child,{'kind':'tool_result','content':'Do not show raw tool logs'})
+        data=workflows.conversation(self.manager,child)
+        self.assertEqual(data['root'],self.jid)
+        self.assertEqual({r['job']['id'] for r in data['jobs']},{self.jid,child})
+        self.assertNotIn(unrelated['id'],{r['job']['id'] for r in data['jobs']})
+        self.assertEqual(data['science'][0]['text'],'Synthetic science result')
+        self.assertEqual([e['kind'] for r in data['jobs'] for e in r['events']],['message'])
+        result=self.root/'data'/'runs'/self.jid/'artifacts'/('science-result-'+sid+'.md')
+        result.write_text('Changed externally',encoding='utf-8')
+        self.assertEqual(workflows.conversation(self.manager,child)['science'][0]['kind'],'failure')
+
     def test_science_status_and_launch_failures(self):
         with patch.object(Path, 'is_file', return_value=False):
             self.assertEqual(workflows.science_app('status')['state'], 'missing')

@@ -24,7 +24,7 @@ function conversationEntries(job,events){
 }
 function chatAvatar(actor){
   const avatar=node('span',undefined,'chat-avatar '+actor);
-  const icon=chatIcons[actor];
+  const icon=chatIcons[actor==='science'?'claude':actor];
   if(icon){const img=node('img');img.src='data:image/svg+xml,'+encodeURIComponent(icon);img.alt='';img.width=24;img.height=24;avatar.append(img);}
   else avatar.textContent=actor==='user'?'나':'↔';
   avatar.setAttribute('aria-hidden','true');return avatar;
@@ -48,19 +48,43 @@ function conversationModels(job,events){
   }
   return {labels,current:current&&current.phase===job.phase?`${names[current.actor]} · ${describe(scopes.get(current.key))}`:''};
 }
-function renderConversation({job,events}){
-  const models=conversationModels(job,events);
-  const feed=$('chat-feed'),reset=feed.dataset.job!==job.id;
+function joinedConversation(detail){
+  const source=detail.conversation;
+  if(!source?.jobs)return {root:detail.job.id,entries:conversationEntries(detail.job,detail.events),models:conversationModels(detail.job,detail.events),latest:detail.job};
+  const labels=new Map(),entries=[...(source.science||[])];
+  for(const record of source.jobs){
+    const {job,events}=record,models=conversationModels(job,events);
+    for(const e of conversationEntries(job,events)){
+      if(e.id==='request'&&job.id!==source.root&&!job.chat_request)continue;
+      const original=String(e.id),entry={...e,id:job.id+':'+e.id,source_job:job.id};
+      if(e.id==='request'&&job.chat_request){entry.text=job.chat_request;entry.label=job.status==='queued'?'다음 작업 대기':statusNames[job.status]||job.status;}
+      entries.push(entry);
+      if(models.labels.has(original))labels.set(entry.id,models.labels.get(original));
+    }
+  }
+  const latest=source.jobs.at(-1).job;
+  const active=source.jobs.find(r=>['running','waiting'].includes(r.job.status));
+  const current=active?conversationModels(active.job,active.events).current:'';
+  entries.sort((a,b)=>(a.at||0)-(b.at||0)||String(a.id).localeCompare(String(b.id)));
+  return {root:source.root,entries,models:{labels,current},latest,active:active?.job};
+}
+function renderConversation(detail){
+  const {job}=detail,joined=joinedConversation(detail),{models}=joined;
+  const feed=$('chat-feed'),reset=feed.dataset.job!==joined.root;
   const follow=reset||feed.scrollHeight-feed.scrollTop-feed.clientHeight<72;
-  if(reset){feed.replaceChildren();feed.dataset.job=job.id;}
-  const existing=new Set(Array.from(feed.children,e=>e.dataset.event));
+  if(reset){feed.replaceChildren();feed.dataset.job=joined.root;}
+  const existing=new Map(Array.from(feed.children,e=>[e.dataset.event,e]));
   let added=false;
-  for(const e of conversationEntries(job,events)){
-    if(existing.has(String(e.id)))continue;
-    const actor=['claude','codex','user'].includes(e.actor)?e.actor:'host';
-    const card=node('article',undefined,'chat-message '+actor);card.dataset.event=e.id;
+  let previous=null;
+  for(const e of joined.entries){
+    const signature=JSON.stringify([e.actor,e.kind,e.text,e.review,models.labels.get(String(e.id))]);
+    if(existing.has(String(e.id))){const card=existing.get(String(e.id));if(card.dataset.signature===signature){const label=card.querySelector('[data-field="label"]');if(label&&label.textContent!==e.label)label.textContent=e.label;previous=card;continue;}card.remove();}
+    const actor=['claude','codex','science','user'].includes(e.actor)?e.actor:'host';
+    const card=node('article',undefined,'chat-message '+actor);card.dataset.event=e.id;card.dataset.signature=signature;
     const content=node('div',undefined,'chat-content'),meta=node('div',undefined,'chat-meta');
-    meta.append(node('strong',({user:'나',host:'Workbench',codex:'Codex · GPT',claude:'Claude'})[actor]),node('span',e.label));
+    const label=node('span',e.label);label.dataset.field='label';
+    meta.append(node('strong',({user:'나',host:'Workbench',codex:'Codex · GPT',claude:'Claude',science:'Claude Science'})[actor]),label);
+    if(e.source_job&&e.source_job!==job.id){const link=node('button','작업 열기','chat-job-link');link.type='button';link.addEventListener('click',()=>selectJob(e.source_job));meta.append(link);}
     if(models.labels.has(String(e.id)))meta.append(node('span',models.labels.get(String(e.id)),'chat-model'));
     if(e.at){const time=node('time',new Date(e.at*1000).toLocaleTimeString('ko-KR',{hour:'2-digit',minute:'2-digit'}));time.dateTime=new Date(e.at*1000).toISOString();meta.append(time);}
     const bubble=node('div',undefined,'chat-bubble');
@@ -73,16 +97,34 @@ function renderConversation({job,events}){
       const scope=node('details');scope.append(node('summary','확인 범위와 한계'));
       for(const [key,label] of [['coverage','확인 범위'],['limitations','한계']]){scope.append(node('strong',label));for(const value of e.review[key]||[])scope.append(node('p',value));}bubble.append(scope);
     }
-    content.append(meta,bubble);card.append(chatAvatar(actor),content);feed.append(card);added=true;
+    content.append(meta,bubble);card.append(chatAvatar(actor),content);feed.insertBefore(card,previous?previous.nextSibling:feed.firstChild);previous=card;added=true;
   }
-  const active=['running','waiting'].includes(job.status)&&models.current;
-  $('chat-status').textContent=`${statusNames[job.status]||job.status} · ${phaseNames[job.phase]||job.phase||''}${active?' · '+models.current:''}`;
+  const shown=joined.active||joined.latest,active=['running','waiting'].includes(shown.status)&&models.current;
+  $('chat-status').textContent=`${statusNames[shown.status]||shown.status} · ${phaseNames[shown.phase]||shown.phase||''}${active?' · '+models.current:''}`;
+  $('chat-input').placeholder=['running','waiting','queued'].includes(joined.latest.status)?'추가 요청 · 현재 작업이 끝난 뒤 실행':'추가 요청을 입력하세요';
+  $('chat-permission').textContent=joined.latest.allow_edit?'원본 편집 허용':'원본 편집 안 함';
   if(follow&&added)requestAnimationFrame(()=>{feed.scrollTop=feed.scrollHeight;});
   if(follow)$('chat-latest').textContent='최신 메시지 ↓';
   else if(added)$('chat-latest').textContent='새 메시지 · 아래로 ↓';
 }
 $('chat-latest').addEventListener('click',()=>{$('chat-feed').scrollTop=$('chat-feed').scrollHeight;$('chat-latest').textContent='최신 메시지 ↓';});
 $('chat-followup').addEventListener('click',()=>openFollowup('supplement'));
+let pendingChat=null;
+$('chat-input').addEventListener('input',()=>{if(state.selected)state.drafts['chat:'+state.selected]=$('chat-input').value;});
+$('chat-input').addEventListener('keydown',e=>{if(e.key==='Enter'&&(e.ctrlKey||e.metaKey)&&!e.isComposing){e.preventDefault();$('chat-form').requestSubmit();}});
+$('chat-form').addEventListener('submit',async e=>{
+  e.preventDefault();if($('chat-send').disabled)return;
+  const jid=state.selected,submitted=$('chat-input').value,text=submitted.trim();if(!jid||!text)return;
+  if(!pendingChat||pendingChat.jid!==jid||pendingChat.text!==text)pendingChat={jid,text,message_id:crypto.randomUUID().replaceAll('-','')};
+  $('chat-send').disabled=true;
+  try{
+    const child=await api(`/api/jobs/${jid}/message`,pendingChat);
+    pendingChat=null;if(state.drafts['chat:'+jid]===submitted)delete state.drafts['chat:'+jid];
+    if(state.selected===jid){if($('chat-input').value===submitted)$('chat-input').value='';$('chat-send-status').textContent=child.status==='queued'?'다음 작업으로 접수됨':'요청 접수됨';}
+    await refresh();
+  }catch(error){if(state.selected===jid)$('chat-send-status').textContent=error.message;}
+  finally{$('chat-send').disabled=false;}
+});
 let workflowKey='', workflowData=null;
 const paneState=new Map(), pageStarted=Date.now()/1000;
 function button(text,action,cls='secondary'){const b=node('button',text,cls);b.type='button';b.addEventListener('click',async()=>{b.disabled=true;try{await action();}catch(e){notice(e.message);}finally{b.disabled=false;}});return b;}
