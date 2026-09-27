@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
+from http.client import HTTPConnection
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -213,6 +214,25 @@ class WorkbenchTests(unittest.TestCase):
                 self.assertNotIn(self.manager.nonce.encode(), raw)
         finally:
             server.shutdown(); server.server_close(); thread.join(timeout=3)
+
+    def test_rejected_post_body_does_not_poison_keep_alive(self):
+        server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.manager.port = server.server_address[1]
+        server.manager = self.manager
+        thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
+        conn = HTTPConnection('127.0.0.1', self.manager.port, timeout=3)
+        hdr = {'Origin': self.manager.origin, 'Content-Type': 'application/json'}
+        try:
+            conn.request('POST', '/api/jobs', json.dumps({'request': 'sent before pairing'}), {**hdr, 'Authorization': 'Bearer stale'})
+            with conn.getresponse() as response:
+                self.assertEqual(response.status, 403)
+                response.read()
+            conn.request('POST', '/api/settings', json.dumps({'limit': 2}), {**hdr, 'Authorization': 'Bearer ' + self.manager.token})
+            with conn.getresponse() as response:
+                self.assertEqual(response.status, 200)
+                self.assertEqual(json.load(response), {'limit': 2})
+        finally:
+            conn.close(); server.shutdown(); server.server_close(); thread.join(timeout=3)
 
     def test_secret_shaped_fields_are_redacted(self):
         self.assertEqual(redact({'api_key': 'value', 'usage': {'input_tokens': 42}}), {'api_key': '[redacted]', 'usage': {'input_tokens': 42}})

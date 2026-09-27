@@ -799,6 +799,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
         if length is not None:
             self.send_header('Content-Length', str(length))
+        if self.close_connection:
+            self.send_header('Connection', 'close')
         if attachment:
             from urllib.parse import quote
             self.send_header('Content-Disposition', "attachment; filename*=UTF-8''" + quote(attachment))
@@ -974,8 +976,10 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
         except PermissionError as exc:
+            self.close_connection = True  # The body may be unread; left in the stream it becomes the next request line.
             self.reply({'error': str(exc)}, 403)
         except (KeyError, ValueError, OSError, ReviewBlocked) as exc:
+            self.close_connection = True
             self.reply({'error': str(exc)}, 400)
 
 
