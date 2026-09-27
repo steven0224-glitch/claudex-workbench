@@ -8,6 +8,8 @@ from pathlib import Path
 import time
 import uuid
 
+from processes import NO_WINDOW
+
 TERMINAL = {'completed', 'blocked', 'failed', 'interrupted'}
 
 
@@ -232,12 +234,14 @@ def usage(manager, jid):
 
 
 def science_app(action):
-    cli = Path(os.environ.get('LOCALAPPDATA', '')) / 'Programs/ClaudeScience/claude-science.com'
+    candidates = [Path(os.environ.get('LOCALAPPDATA', '')) / 'Programs/ClaudeScience/claude-science.com'] if os.name == 'nt' else [
+        Path.home() / '.local/bin/claude-science', Path('/Applications/Claude Science.app/Contents/Resources/bin/claude-science')]
+    cli = next((path for path in candidates if path.is_file()), candidates[0])
     if not cli.is_file():
         return {'ok': False, 'state': 'missing', 'message': 'Claude Science 설치를 찾지 못했습니다.'}
     def run(*args):
         return subprocess.run([str(cli), *args], capture_output=True, text=True,
-                              encoding='utf-8', errors='replace', timeout=15, creationflags=0x08000000, check=True)
+                              encoding='utf-8', errors='replace', timeout=15, creationflags=NO_WINDOW, check=True)
     def status():
         value = json.loads(run('status').stdout)
         if not isinstance(value, dict) or type(value.get('running')) is not bool:

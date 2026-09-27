@@ -20,7 +20,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 import uuid
 import webbrowser
 
-from processes import Job
+from processes import Job, NO_WINDOW, WORKER_SPAWN
 import workflows
 import science_mcp
 from workflows import canonical, overlaps
@@ -41,7 +41,7 @@ class ReviewBlocked(Exception):
 
 
 def git(root, *args, required=True):
-    result = subprocess.run(['git', '-C', str(root), *args], capture_output=True, timeout=30, creationflags=0x08000000)
+    result = subprocess.run(['git', '-C', str(root), *args], capture_output=True, timeout=30, creationflags=NO_WINDOW)
     if result.returncode and required:
         raise RuntimeError(result.stderr.decode('utf-8', errors='replace').strip())
     return result.stdout if result.returncode == 0 else None
@@ -170,7 +170,9 @@ def download_path(directory, name):
     declared = Path(directory).absolute()
     for ancestor in (declared, *declared.parents):
         info = ancestor.lstat()
-        if stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & 0x400:
+        # macOS aliases such as /var -> /private/var are root-owned links directly under /; other users cannot plant them.
+        system_alias = os.name != 'nt' and ancestor.parent == Path('/') and info.st_uid == 0
+        if (stat.S_ISLNK(info.st_mode) and not system_alias) or getattr(info, 'st_file_attributes', 0) & 0x400:
             raise ValueError('연결된 결과 폴더는 사용할 수 없습니다.')
     root = declared.resolve()
     path = root / name
@@ -460,16 +462,19 @@ class Manager:
             env.pop(key, None)
         env['PYTHONIOENCODING'] = 'utf-8'
         # Windows venv python.exe is a redirector. Launch the actual interpreter inside the job.
-        if sys.prefix != sys.base_prefix:
-            env['PYTHONPATH'] = str(Path(sys.prefix) / 'Lib/site-packages') + os.pathsep + env.get('PYTHONPATH', '')
+        interpreter = sys.executable
+        if os.name == 'nt':
+            interpreter = getattr(sys, '_base_executable', sys.executable)
+            if sys.prefix != sys.base_prefix:
+                env['PYTHONPATH'] = str(Path(sys.prefix) / 'Lib/site-packages') + os.pathsep + env.get('PYTHONPATH', '')
         containment = Job()
         stderr, proc = None, None
         result, failure, cleaned, assigned = None, None, False, False
         try:
             stderr = (folder / f'{phase}-{uuid.uuid4().hex[:8]}.stderr.log').open('w', encoding='utf-8')
-            proc = subprocess.Popen([getattr(sys, '_base_executable', sys.executable), '-X', 'utf8', '-u', str(ROOT / 'providers.py')],
+            proc = subprocess.Popen([interpreter, '-X', 'utf8', '-u', str(ROOT / 'providers.py')],
                 cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr,
-                text=True, encoding='utf-8', env=env, creationflags=0x08000000)
+                text=True, encoding='utf-8', env=env, **WORKER_SPAWN)
             with self.cv:
                 self.workers[jid] = {'job': containment, 'process': proc, 'started': time.monotonic(), 'last_output': time.monotonic(), 'seen_output': False}
             containment.assign(proc.pid)
@@ -989,7 +994,7 @@ def main():
     threading.Thread(target=manager.watchdog, daemon=True).start()
     if args.open:
         manager.reopen()
-    print(f'Claudex Workbench: {manager.origin} (pair using start.ps1)', flush=True)
+    print(f'Claudex Workbench: {manager.origin} (pair using {"start.ps1" if os.name == "nt" else "start.sh"})', flush=True)
     try:
         server.serve_forever()
     finally:
@@ -997,7 +1002,8 @@ def main():
         with manager.cv:
             manager.cv.notify_all()
         server.server_close()
-        # The process-held Job Object closes on process exit and contains all descendants.
+        # Windows: the process-held Job Object closes on process exit and contains all descendants.
+        # POSIX: workers watch their parent (processes.exit_with_parent) and kill their own tree.
 
 
 if __name__ == '__main__':

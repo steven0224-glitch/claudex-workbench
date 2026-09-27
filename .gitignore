@@ -13,6 +13,8 @@
 !/processes.py
 !/requirements.txt
 !/start.ps1
+!/start.sh
+!/Claudex Workbench.command
 !/static/
 /static/*
 !/static/app.js
@@ -32,6 +34,7 @@
 !/tests/test_preflight_recovery.py
 !/tests/test_plan_resume.py
 !/tests/test_execution_settings.py
+!/tests/test_posix_containment.py
 !/docs/
 /docs/*
 !/docs/transport-notes.md

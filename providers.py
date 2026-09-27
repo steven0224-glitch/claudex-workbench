@@ -11,6 +11,8 @@ import shutil
 import sys
 import uuid
 
+from processes import NO_WINDOW, exit_with_parent
+
 SENSITIVE = {'authorization', 'api_key', 'access_token', 'refresh_token', 'password', 'secret', 'client_secret', 'bearer_token'}
 EVENT_CONTEXT = ContextVar('event_context', default={})
 EFFORTS = ('low', 'medium', 'high', 'xhigh', 'max')
@@ -123,13 +125,22 @@ def installed_runner(path=None):
     return module, path
 
 
+def _version_key(name):
+    return tuple(int(part) if part.isdigit() else -1 for part in name.split('.'))
+
+
 def cli_path(provider):
     configured = os.environ.get('CLAUDEX_' + provider.upper() + '_CLI')
     candidates = [configured] if configured else []
     if provider == 'claude':
-        candidates += [str(Path.home() / '.local/bin/claude.exe'), shutil.which('claude')]
+        candidates += [str(Path.home() / '.local/bin/claude.exe'), str(Path.home() / '.local/bin/claude'), shutil.which('claude')]
+        # macOS desktop app bundles its CLI per version; prefer the newest.
+        bundles = Path.home() / 'Library/Application Support/Claude/claude-code'
+        versions = sorted(bundles.glob('*/claude.app/Contents/MacOS/claude'), key=lambda p: _version_key(p.parents[3].name), reverse=True)
+        candidates += [str(p) for p in versions]
     else:
-        candidates += [str(Path.home() / 'AppData/Roaming/npm/codex.cmd'), shutil.which('codex')]
+        candidates += [str(Path.home() / 'AppData/Roaming/npm/codex.cmd'), shutil.which('codex'),
+            '/Applications/ChatGPT.app/Contents/Resources/codex', '/Applications/Codex.app/Contents/Resources/codex']
     return next((str(Path(p).resolve()) for p in candidates if p and Path(p).is_file()), None)
 
 
@@ -189,7 +200,7 @@ async def claude(cfg, bridge):
 
     executable = cli_path('claude')
     if not executable or Path(executable).suffix.lower() in ('.cmd', '.bat'):
-        raise RuntimeError('A native Claude CLI is required. Set CLAUDEX_CLAUDE_CLI to claude.exe.')
+        raise RuntimeError('A native Claude CLI is required. Set CLAUDEX_CLAUDE_CLI to the claude executable.')
     research = cfg['kind'] != 'code'
     readonly = cfg.get('readonly', False)
     delegator = Delegator(cfg, bridge)
@@ -294,7 +305,7 @@ async def codex(cfg, bridge):
     runner, _ = installed_runner(cfg.get('runner'))
     argv = runner.cli_prefix('codex', cli_path('codex')) + ['app-server', '--stdio']
     proc = await asyncio.create_subprocess_exec(*argv, cwd=cfg['project'], stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, creationflags=0x08000000,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, creationflags=NO_WINDOW,
         limit=8 * 1024 * 1024)  # Full config responses can exceed asyncio's default 64 KiB line limit.
     pending, serial = {}, 0
     completed = asyncio.get_running_loop().create_future()
@@ -491,7 +502,7 @@ async def review_preflight(cfg, runner):
     proc = None
     try:
         proc = await asyncio.create_subprocess_exec(*argv, cwd=cfg['project'], stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, creationflags=0x08000000)
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, creationflags=NO_WINDOW)
         out, err = await asyncio.wait_for(proc.communicate(), 120)
         if proc.returncode:
             raise RuntimeError((err or out).decode('utf-8', errors='replace')[-4000:])
@@ -547,7 +558,7 @@ async def review(cfg):
     argv += ['--timeout', '1700']
     emit('diagnostic', text='독립 검사자를 시작합니다. 검사 중에는 결과가 도착할 때까지 별도 활동 출력이 없을 수 있습니다.')
     proc = await asyncio.create_subprocess_exec(*argv, stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, creationflags=0x08000000)
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, creationflags=NO_WINDOW)
     out, err = await asyncio.wait_for(proc.communicate(), 1770)
     results = list(Path(cfg['review_dir']).glob('claudex-*/result.json'))
     if proc.returncode or len(results) != 1:
@@ -581,6 +592,7 @@ async def main(cfg):
 
 
 if __name__ == '__main__':
+    exit_with_parent()
     config = json.loads(sys.stdin.readline())
     if config.get('expected_pid', os.getpid()) != os.getpid():
         emit('failure', error='Worker interpreter differs from the contained process; execution refused.')
