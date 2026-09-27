@@ -233,6 +233,64 @@ def usage(manager, jid):
             'note': '실행 시간은 질문 대기를 제외합니다. 호출 수는 최상위 단계 시작 횟수이며 내부 API·서브에이전트 호출 수가 아닙니다. 사용량 원문은 제공자 보고값이고 누적값을 합산하지 않습니다.'}
 
 
+class QuotaWarning(ValueError):
+    pass
+
+
+PROVIDER_NAMES = {'claude': 'Claude', 'codex': 'Codex'}
+
+
+def when(ts):
+    return time.strftime('%m-%d %H:%M', time.localtime(ts))
+
+
+def quota_state(windows, now):
+    # A window whose reported reset time has passed no longer describes the account.
+    live = [w for w in windows.values() if not (w.get('resets_at') and w['resets_at'] <= now)]
+    used = [w for w in live if w.get('used_pct') is not None]
+    level = ('rejected' if any(w.get('status') == 'rejected' for w in live) else
+             'warning' if any(w.get('status') == 'allowed_warning' or (w.get('used_pct') or 0) >= 90 for w in live) else
+             'ok' if live else 'unknown')
+    binding = min(used, key=lambda w: 100 - w['used_pct'], default=None)
+    resets = [w['resets_at'] for w in live if w.get('resets_at')]
+    return {'level': level, 'windows': sorted(live, key=lambda w: w['window']),
+            'remaining': None if binding is None else max(0, 100 - binding['used_pct']),
+            'binding': binding, 'long_reset': max(resets, default=None),
+            'seen_at': max((w.get('seen_at', 0) for w in live), default=None)}
+
+
+def quota_summary(quota, now=None):
+    now = now or time.time()
+    states = {p: quota_state(quota.get(p, {}), now) for p in PROVIDER_NAMES}
+    # ponytail: openllms "steward" weights (remaining 0.3, reset urgency 0.6) without per-account soft-fail; tune if hints feel wrong.
+    def score(s):
+        urgency = 0.0
+        if s['long_reset']:
+            urgency = min(1.0, 1 / (max(60, s['long_reset'] - now) / 3600 + 0.25))
+        return 0.3 * s['remaining'] / 100 + 0.6 * urgency
+    suggest = None
+    if all(s['level'] != 'unknown' for s in states.values()):
+        eligible = [p for p, s in states.items() if s['level'] != 'rejected' and s['remaining'] is not None and s['remaining'] >= 10]
+        suggest = max(eligible, key=lambda p: score(states[p]), default=None)
+    return {**states, 'suggest': suggest,
+            'note': '마지막 작업에서 제공자가 보고한 한도입니다. 추천은 참고용이며 담당자를 자동으로 바꾸지 않습니다.'}
+
+
+def quota_warnings(quota, providers, now=None):
+    now = now or time.time()
+    lines = []
+    for provider in providers:
+        state = quota_state(quota.get(provider, {}), now)
+        if state['level'] not in ('warning', 'rejected'):
+            continue
+        for w in state['windows']:
+            if w.get('status') in ('rejected', 'allowed_warning') or (w.get('used_pct') or 0) >= 90:
+                used = '소진' if w.get('status') == 'rejected' else f"{w['used_pct']:g}% 사용" if w.get('used_pct') is not None else '경고'
+                reset = f" · 리셋 예정 {when(w['resets_at'])}" if w.get('resets_at') else ''
+                lines.append(f"{PROVIDER_NAMES[provider]} {w['window']} 한도 {used}{reset}")
+    return lines
+
+
 def science_app(action):
     candidates = [Path(os.environ.get('LOCALAPPDATA', '')) / 'Programs/ClaudeScience/claude-science.com'] if os.name == 'nt' else [
         Path.home() / '.local/bin/claude-science', Path('/Applications/Claude Science.app/Contents/Resources/bin/claude-science')]

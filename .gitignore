@@ -35,6 +35,7 @@
 !/tests/test_plan_resume.py
 !/tests/test_execution_settings.py
 !/tests/test_posix_containment.py
+!/tests/test_quota.py
 !/docs/
 /docs/*
 !/docs/transport-notes.md

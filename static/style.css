@@ -189,6 +189,8 @@ dialog::backdrop{background:#24334a40;backdrop-filter:blur(6px)}
 .dialog-footer span{font-size:12px;color:var(--muted)}
 .dialog-footer .primary{flex-shrink:0}
 .form-error{font-size:12px;color:#a02c3e;margin-top:12px;line-height:1.7}
+.field-help.warn,.quota-line.warning,.quota-line.rejected{color:#a02c3e}
+.field-help:empty{display:none}
 .form-error:empty{margin:0}
 /* Reading and overlapping surfaces block underlying text; chrome stays clear. */
 :root{--glass-reading:#f1f6f9}

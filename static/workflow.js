@@ -8,7 +8,7 @@ function compactTimeline(events){
   if(target.dataset.signature===signature)return;target.dataset.signature=signature;target.replaceChildren();
   const groups=[];
   for(const e of events){
-    if(['status','result','usage','environment'].includes(e.kind))continue;
+    if(['status','result','usage','environment','rate_limit'].includes(e.kind))continue;
     const category=['tool','tool_result','hook','diagnostic','session'].includes(e.kind)?'도구·실행 기록':({message:'진행 메시지',question:'사용자 질문',review:'검토 결과',failure:'실행 실패'}[e.kind]||'작업 정보');
     const key=(e.actor||'host')+':'+(e.subagent_id||'')+':'+category,prior=groups.at(-1);
     if(prior?.key===key)prior.items.push(e);else groups.push({key,category,items:[e]});

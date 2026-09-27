@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import shutil
 import sys
+import time
 import uuid
 
 from processes import NO_WINDOW, exit_with_parent
@@ -106,6 +107,40 @@ def bounded(value):
     return value
 
 
+CLAUDE_WINDOWS = {'five_hour': '5h', 'seven_day': '7d', 'seven_day_opus': '7d-opus', 'seven_day_sonnet': '7d-sonnet', 'overage': 'overage'}
+
+
+def claude_rate_limit(info):
+    used = None if info.utilization is None else round(info.utilization * 100, 1)
+    return {'source': 'claude', 'windows': [{'window': CLAUDE_WINDOWS.get(info.rate_limit_type, info.rate_limit_type or 'unknown'),
+        'used_pct': used, 'resets_at': info.resets_at, 'status': info.status}]}
+
+
+def codex_rate_limit(snapshot):
+    windows = []
+    for key in ('primary', 'secondary'):
+        w = (snapshot or {}).get(key)
+        if not isinstance(w, dict) or not isinstance(w.get('usedPercent'), (int, float)):
+            continue  # Sparse updates omit windows; the host keeps the previous value.
+        mins, used, reset = w.get('windowDurationMins'), w['usedPercent'], w.get('resetsAt')
+        name = (f'{mins // 1440}d' if mins and mins % 1440 == 0 else f'{mins // 60}h' if mins and mins % 60 == 0
+                else f'{mins}m' if mins else key)
+        if reset and reset > 10**12:
+            reset //= 1000
+        # ponytail: Codex reports percentages only; 90% as the warning line mirrors Claude's allowed_warning.
+        windows.append({'window': name, 'used_pct': used, 'resets_at': reset,
+            'status': 'rejected' if used >= 100 else 'allowed_warning' if used >= 90 else 'allowed'})
+    return {'source': 'codex', 'windows': windows}
+
+
+def recovery_hint(seen):
+    times = [w['resets_at'] for w in seen.values() if w.get('status') == 'rejected' and w.get('resets_at')]
+    if not times:
+        return '한도 복구 후 이어서 실행하세요. '
+    return ('제공자 보고 리셋 예정 ' + time.strftime('%m-%d %H:%M', time.localtime(max(times)))
+            + ' 이후 이어서 실행하세요(복구 보장은 아님). ')
+
+
 def final_answer(messages):
     answer = [text for phase, text in messages if phase == 'final_answer']
     if not answer:
@@ -196,7 +231,7 @@ def rules(cfg):
 async def claude(cfg, bridge):
     from claude_agent_sdk import (ClaudeSDKClient, ClaudeAgentOptions, create_sdk_mcp_server, tool,
         HookMatcher, PermissionResultAllow, PermissionResultDeny, AssistantMessage, UserMessage,
-        SystemMessage, ResultMessage, TextBlock, ToolUseBlock, ToolResultBlock)
+        SystemMessage, ResultMessage, TextBlock, ToolUseBlock, ToolResultBlock, RateLimitEvent)
 
     executable = cli_path('claude')
     if not executable or Path(executable).suffix.lower() in ('.cmd', '.bat'):
@@ -266,7 +301,7 @@ async def claude(cfg, bridge):
         include_hook_events=True, max_turns=cfg.get('max_turns', 80),
         stderr=lambda text: emit('diagnostic', text=text),
     )
-    final = None
+    final, seen = None, {}
     async with ClaudeSDKClient(options=options) as client:
         await client.query(cfg['prompt'])
         async for message in client.receive_response():
@@ -282,13 +317,17 @@ async def claude(cfg, bridge):
                 for block in message.content:
                     if isinstance(block, ToolResultBlock):
                         emit('tool_result', tool_id=block.tool_use_id, content=block.content, is_error=block.is_error)
+            elif isinstance(message, RateLimitEvent):
+                limit = claude_rate_limit(message.rate_limit_info)
+                seen.update({w['window']: w for w in limit['windows']})
+                emit('rate_limit', **limit)
             elif isinstance(message, ResultMessage):
                 emit('session', session_id=message.session_id)
                 emit('usage', usage=message.usage)
                 if message.is_error:
                     detail = '; '.join(part for part in [message.result, *(message.errors or [])] if part) or message.subtype
                     if message.api_error_status == 429:
-                        detail = 'Claude 요청이 한도 제한(HTTP 429)으로 거절됐습니다. 한도 복구 후 이어서 실행하세요. ' + detail
+                        detail = 'Claude 요청이 한도 제한(HTTP 429)으로 거절됐습니다. ' + recovery_hint(seen) + detail
                     elif message.api_error_status:
                         detail = f'Claude API 오류 (HTTP {message.api_error_status}): ' + detail
                     raise RuntimeError(detail)
@@ -309,8 +348,14 @@ async def codex(cfg, bridge):
         limit=8 * 1024 * 1024)  # Full config responses can exceed asyncio's default 64 KiB line limit.
     pending, serial = {}, 0
     completed = asyncio.get_running_loop().create_future()
-    finals = []
+    finals, seen = [], {}
     handlers = set()
+
+    def note_limits(snapshot):
+        limit = codex_rate_limit(snapshot)
+        if limit['windows']:
+            seen.update({w['window']: w for w in limit['windows']})
+            emit('rate_limit', **limit)
 
     async def send(value):
         proc.stdin.write((json.dumps(value) + '\n').encode())
@@ -409,6 +454,8 @@ async def codex(cfg, bridge):
                         emit('tool_result', item=item)
                 elif method == 'thread/tokenUsage/updated':
                     emit('usage', usage=params.get('tokenUsage'))
+                elif method == 'account/rateLimits/updated':
+                    note_limits(params.get('rateLimits'))
                 elif method and method.startswith('hook/'):
                     emit('hook', event=params)
                 elif method == 'mcpServer/startupStatus/updated':
@@ -434,6 +481,10 @@ async def codex(cfg, bridge):
     try:
         await call('initialize', {'clientInfo': {'name': 'claudex_workbench', 'version': '0.1.0'}, 'capabilities': {'experimentalApi': True}})
         await send({'method': 'initialized', 'params': {}})
+        try:
+            note_limits((await asyncio.wait_for(call('account/rateLimits/read', {}), 15) or {}).get('rateLimits'))
+        except Exception as exc:  # Quota display is advisory; API-key logins or older CLIs may not report it.
+            emit('diagnostic', text=f'Codex 한도 조회를 건너뜁니다: {exc}')
         overrides = {'features.multi_agent': False, 'features.multi_agent_v2': False}
         if cfg.get('effort'):
             overrides['model_reasoning_effort'] = cfg['effort']
@@ -473,7 +524,11 @@ async def codex(cfg, bridge):
         await call('turn/start', turn_params)
         turn = await completed
         if turn.get('status') != 'completed':
-            raise RuntimeError(str(turn.get('error') or turn.get('status')))
+            error = turn.get('error') or {}
+            detail = str(error or turn.get('status'))
+            if isinstance(error, dict) and error.get('codexErrorInfo') in ('usageLimitExceeded', 'rateLimitExceeded'):
+                detail = 'Codex 요청이 사용 한도로 거절됐습니다. ' + recovery_hint(seen) + detail
+            raise RuntimeError(detail)
         return final_answer(finals)
     finally:
         for task in handlers:

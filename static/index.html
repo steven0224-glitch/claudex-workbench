@@ -43,6 +43,7 @@
           <label>검토 범위<select id="review-mode"><option value="auto">작업 영향에 따라 자동</option><option value="final">최종 검토 포함</option><option value="full">계획 + 최종 검토</option><option value="none">작은 수정: 담당자 검증</option></select></label>
         </div>
         <p class="field-help">자동 배정: 개발은 Codex, 연구·문서는 Claude가 담당합니다.</p>
+        <p class="field-help" id="quota-hint" aria-live="polite"></p>
         <details class="evidence-fields"><summary>검토 필수 파일 추가 (선택)</summary>
           <label for="required-files">필수 근거 파일 경로</label>
           <textarea id="required-files" rows="2" placeholder="프로젝트 밖의 필수 근거 파일은 절대 경로를 한 줄에 하나씩 입력하세요."></textarea>

@@ -270,6 +270,13 @@ class Manager:
         self.store.secrets.add(self.token)
         self.nonce = None
         self.opener, self.last_open = opener, 0.0
+        self.quota_file = self.data / 'quota.json'
+        try:
+            self.quota = json.loads(self.quota_file.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            self.quota = {}
+        if not isinstance(self.quota, dict):
+            self.quota = {}
         for job in self.jobs.values():
             if job['status'] not in TERMINAL:
                 job.update(status='interrupted', error='앱이 종료되어 작업이 중단되었습니다. 상태 확인 후 이어서 실행하세요.')
@@ -306,6 +313,23 @@ class Manager:
             self.store.event(job['id'], {'kind': 'status', 'status': job['status'], 'phase': job.get('phase'), 'error': job.get('error')})
             self.cv.notify_all()
 
+    def note_quota(self, event):
+        source, windows = event.get('source'), event.get('windows')
+        if source not in workflows.PROVIDER_NAMES or not isinstance(windows, list):
+            return
+        with self.cv:
+            known = self.quota.setdefault(source, {})
+            for w in windows:
+                if isinstance(w, dict) and isinstance(w.get('window'), str):
+                    known[w['window']] = {k: w.get(k) for k in ('window', 'used_pct', 'resets_at', 'status')} | {'seen_at': time.time()}
+            temp = self.quota_file.with_suffix('.tmp')
+            temp.write_text(json.dumps(self.quota), encoding='utf-8')
+            os.replace(temp, self.quota_file)
+
+    def quota_snapshot(self):
+        with self.cv:
+            return {provider: dict(windows) for provider, windows in self.quota.items() if isinstance(windows, dict)}
+
     def public_jobs(self):
         with self.cv:
             return [dict(job) for job in sorted(self.jobs.values(), key=lambda j: j['created'], reverse=True)]
@@ -326,6 +350,10 @@ class Manager:
                 any(not isinstance(p, str) or not p or len(p) > 4096 or '\x00' in p or not Path(p).is_absolute() for p in required)):
             raise ValueError('검토 필수 파일은 절대 경로로 최대 100개까지 입력하세요.')
         kind, lead, review = route(kind, request, lead, review)
+        needed = [lead] + ([{'claude': 'codex', 'codex': 'claude'}[lead]] if review != 'none' else [])
+        warnings = workflows.quota_warnings(self.quota_snapshot(), needed)
+        if warnings and not lineage and values.get('acknowledge_quota') is not True:
+            raise workflows.QuotaWarning('한도 경고: ' + ' / '.join(warnings) + '.')
         execution = execution_settings(values.get('execution'))
         now = time.time()
         job = {'id': uuid.uuid4().hex, 'request': request.strip(), 'title': request.strip().splitlines()[0][:70],
@@ -341,6 +369,8 @@ class Manager:
             self.jobs[job['id']] = job
             self.store.save(job)
         self.store.event(job['id'], {'kind': 'route', 'actor': 'host', 'text': f"{kind} → {lead}; 검토: {review}. 직접 지정한 담당자는 우선 적용됩니다."})
+        if warnings:
+            self.store.event(job['id'], {'kind': 'diagnostic', 'actor': 'host', 'text': '시작 시점 한도 경고를 확인하고 진행했습니다: ' + ' / '.join(warnings)})
         self.launch(job)
         return dict(job)
 
@@ -505,6 +535,8 @@ class Manager:
                     result = event.get('text', '')
                 elif event['kind'] == 'failure':
                     failure = event.get('error')
+                elif event['kind'] == 'rate_limit':
+                    self.note_quota(event)
                 with self.cv:
                     self.cv.notify_all()
             proc.wait(timeout=10)
@@ -832,7 +864,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(data)
             elif path == '/api/jobs':
                 self.reply({'jobs': self.manager.public_jobs(), 'questions': self.manager.store.questions(), 'limit': self.manager.limit,
-                    'providers': {p: bool(cli_path(p)) for p in ('claude', 'codex')}})
+                    'providers': {p: bool(cli_path(p)) for p in ('claude', 'codex')},
+                    'quota': workflows.quota_summary(self.manager.quota_snapshot())})
             elif re.fullmatch(r'/api/jobs/[a-f0-9]{32}/(workflow|changes|evidence)', path):
                 _, _, _, jid, action = path.split('/')
                 job = self.manager.jobs[jid]
@@ -906,7 +939,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.manager.reopen()
                 self.reply({'opened': True})
             elif path == '/api/jobs':
-                self.reply(self.manager.create(values), 201)
+                try:
+                    self.reply(self.manager.create(values), 201)
+                except workflows.QuotaWarning as exc:
+                    self.reply({'error': str(exc), 'quota_warning': True}, 409)
             elif path == '/api/settings':
                 limit = values.get('limit')
                 if type(limit) is not int or not 1 <= limit <= 4:
