@@ -488,8 +488,11 @@ dialog[aria-label='Claude Science 연결'] h2{font-size:22px;letter-spacing:-.5p
   dialog[open]{opacity:1;transform:none;transition-duration:var(--duration-surface)}
   dialog::backdrop{opacity:0;transition:opacity 140ms ease,display 140ms allow-discrete,overlay 140ms allow-discrete}
   dialog[open]::backdrop{opacity:1;transition-duration:var(--duration-surface)}
-  .model-options{transform-origin:top left;transition:opacity 140ms ease,transform 160ms var(--ease-out),display 160ms allow-discrete}
-  @starting-style{dialog[open]{opacity:0;transform:translateY(8px) scale(.99)}dialog[open]::backdrop{opacity:0}.model-options:not([hidden]){opacity:0;transform:translateY(-4px)}}
+  /* Dropdown open/close asymmetry (transitions.dev 05): opens on the surface clock from .97, closes in 140ms to .99. */
+  .model-options{transform-origin:top left;transition:opacity 140ms ease,transform 140ms var(--ease-out),display 140ms allow-discrete}
+  .model-options:not([hidden]){transition-duration:var(--duration-surface)}
+  .model-options[hidden]{transform:translateY(-3px) scale(.99)}
+  @starting-style{dialog[open]{opacity:0;transform:translateY(8px) scale(.99)}dialog[open]::backdrop{opacity:0}.model-options:not([hidden]){opacity:0;transform:translateY(-4px) scale(.97)}}
 }
 @media(max-width:1200px){.job-heading{flex-direction:column;gap:9px}.job-actions{max-width:none;padding:0}.workspace{grid-template-columns:220px minmax(0,1fr)}}
 @media(max-width:1050px){
@@ -722,3 +725,11 @@ dialog{border-color:#d3ddeb;border-radius:14px;padding:28px;background:white;box
 .table-scrollbar::-webkit-scrollbar-button{display:none}
 @media(hover:none){.table-scrollbar{opacity:1}}
 @media(prefers-reduced-motion:reduce){.table-scrollbar{transition:none}}
+/* Status lines (setStatus in app.js): transitions.dev 04 text-states-swap + 15 shimmer-text, mapped to Workbench colors. */
+.t-text-swap{display:inline-block;transition:transform 150ms ease-in-out,filter 150ms ease-in-out,opacity 150ms ease-in-out}
+.t-text-swap.is-exit{transform:translateY(-4px);filter:blur(2px);opacity:0}
+.t-text-swap.is-enter-start{transform:translateY(4px);filter:blur(2px);opacity:0;transition:none}
+.t-shimmer{position:relative;color:var(--muted)}
+.t-shimmer::before{content:attr(data-text);position:absolute;inset:0;pointer-events:none;background:linear-gradient(90deg,transparent 40%,var(--ink) 50%,transparent 60%) 100% 0/400% 100% no-repeat;-webkit-background-clip:text;background-clip:text;color:transparent;-webkit-text-fill-color:transparent;animation:t-shimmer 2s linear infinite}
+@keyframes t-shimmer{to{background-position:0 0}}
+@media(prefers-reduced-motion:reduce){.t-text-swap{transition:none}.t-shimmer::before{animation:none}}

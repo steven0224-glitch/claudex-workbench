@@ -1,5 +1,15 @@
 'use strict';
 const $ = id => document.getElementById(id);
+// Status lines: busy text shimmers, settled text swaps in (transitions.dev 15 shimmer-text, 04 text-states-swap).
+// Same gate as the panel animation: pointer input and no reduced-motion preference.
+function setStatus(el,text,busy=false){
+  if(el.textContent===text&&el.classList.contains('t-shimmer')===busy)return;
+  clearTimeout(el._swapTimer);el.classList.add('t-text-swap');el.classList.remove('is-exit');
+  const apply=()=>{el.textContent=text;el.dataset.text=text;el.classList.toggle('t-shimmer',busy);};
+  if(busy||!el.textContent||motionPreference.matches||document.documentElement.dataset.input!=='pointer')return apply();
+  el.classList.add('is-exit');
+  el._swapTimer=setTimeout(()=>{apply();el.classList.remove('is-exit');el.classList.add('is-enter-start');void el.offsetHeight;el.classList.remove('is-enter-start');},150);
+}
 const state = {token:sessionStorage.getItem('claudex-session') || '', selected:null, jobs:[], detail:null, view:'timeline', after:0, drafts:readDrafts(), refreshTimer:null};
 const statusNames = {queued:'대기 중',running:'진행 중',waiting:'답변 기다림',stopping:'중단 처리 중',interrupted:'중단됨',completed:'완료',blocked:'확인 필요',failed:'실행 실패'};
 const phaseNames = {queued:'차례를 기다립니다',baseline:'기존 상태 확인',plan:'계획 작성',plan_review:'계획 검토',work:'작업 진행',final_review:'최종 검토',done:'결과 전달'};
@@ -274,7 +284,7 @@ function applyComposer(values){
   renderQuotaHint();
 }
 function saveComposer(){
-  if(writeLocal('claudex-compose',composerValues()))$('draft-status').textContent='이 브라우저에 초안 저장됨 · 시작 버튼을 눌러야 실행됩니다.';
+  if(writeLocal('claudex-compose',composerValues()))setStatus($('draft-status'),'이 브라우저에 초안 저장됨 · 시작 버튼을 눌러야 실행됩니다.');
 }
 function saveDrafts(){
   const safe={};
@@ -309,7 +319,7 @@ function cloneJob(){
     'tier':j.execution?.tier||'basic','claude-model':j.execution?.claude?.model||'','claude-effort':j.execution?.claude?.effort||'medium',
     'codex-model':j.execution?.codex?.model||'','codex-effort':j.execution?.codex?.effort||'medium','subagents':!!j.execution?.subagents,
     'allow-edit':false,'required-files':(j.required_files||[]).join('\n'),'budget-minutes':String(j.limits?.minutes??60),'budget-calls':String(j.limits?.calls??12)});
-  compose();$('draft-status').textContent='기존 요청·설정을 복사했습니다. 연구·문서 원본 편집 허용은 꺼져 있습니다. 내용을 확인한 뒤 시작하세요.';
+  compose();setStatus($('draft-status'),'기존 요청·설정을 복사했습니다. 연구·문서 원본 편집 허용은 꺼져 있습니다. 내용을 확인한 뒤 시작하세요.');
 }
 function renderJobList(){
   const filter=$('project-filter'),paths=[...new Set(state.jobs.map(j=>j.project))].sort(),pathSignature=JSON.stringify(paths);
@@ -351,7 +361,7 @@ async function downloadBundle(format){
 }
 function setupWorkspaceTools(){
   applyComposer(readLocal('claudex-compose',{}));renderSavedProjects();
-  $('draft-status').textContent='초안과 설정은 이 브라우저에 저장됩니다. 승인 양식·비밀 입력은 저장하지 않습니다.';
+  setStatus($('draft-status'),'초안과 설정은 이 브라우저에 저장됩니다. 승인 양식·비밀 입력은 저장하지 않습니다.');
   $('draft-tools').append(button('초안 삭제',()=>{
     if(!confirm('작성 중인 새 요청과 저장된 답변 초안을 삭제할까요? 등록된 작업은 유지됩니다.'))return;
     state.drafts={};writeLocal('claudex-drafts',{});$('job-form').reset();saveComposer();questionKey='';if(state.detail)renderQuestions(state.detail.questions);
@@ -359,12 +369,12 @@ function setupWorkspaceTools(){
   $('project-tools').append(button('이 폴더 설정 저장',()=>{
     const path=$('project').value.trim();if(!path.startsWith('/'))throw new Error('폴더의 절대 경로를 입력하세요.');
     const profiles=readLocal('claudex-project-profiles',{});profiles[path]=profileValues();profiles[path].project=path;
-    if(writeLocal('claudex-project-profiles',profiles)){$('draft-status').textContent='이 폴더의 모델·검토·필수 자료·실행 한도를 저장했습니다.';renderSavedProjects();}
+    if(writeLocal('claudex-project-profiles',profiles)){setStatus($('draft-status'),'이 폴더의 모델·검토·필수 자료·실행 한도를 저장했습니다.');renderSavedProjects();}
   }),button('설정 불러오기',()=>{
     const profile=readLocal('claudex-project-profiles',{})[$('project').value.trim()];if(!profile)throw new Error('이 폴더의 저장된 설정이 없습니다.');
-    applyComposer({...profile,'allow-edit':false});saveComposer();$('draft-status').textContent='폴더 설정을 불러왔습니다. 연구·문서 원본 편집 허용은 꺼져 있습니다.';
+    applyComposer({...profile,'allow-edit':false});saveComposer();setStatus($('draft-status'),'폴더 설정을 불러왔습니다. 연구·문서 원본 편집 허용은 꺼져 있습니다.');
   }),button('저장 설정 삭제',()=>{
-    const profiles=readLocal('claudex-project-profiles',{});delete profiles[$('project').value.trim()];writeLocal('claudex-project-profiles',profiles);renderSavedProjects();$('draft-status').textContent='해당 폴더의 저장 설정을 삭제했습니다.';
+    const profiles=readLocal('claudex-project-profiles',{});delete profiles[$('project').value.trim()];writeLocal('claudex-project-profiles',profiles);renderSavedProjects();setStatus($('draft-status'),'해당 폴더의 저장 설정을 삭제했습니다.');
   }));
   const archive=button('작업 보관',async()=>{
     const jid=state.selected;await api(`/api/jobs/${jid}/archive`,{archived:!state.detail.job.archived});await refresh();
