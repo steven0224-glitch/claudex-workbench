@@ -165,7 +165,7 @@ class RegressionTests(unittest.TestCase):
                         captured['web'] = await gate({'tool_name':'WebFetch','tool_input':{'url':'https://example.com'}}, 'web-id', {})
                     async def receive_response(self):
                         yield ResultMessage(subtype='success',duration_ms=1,duration_api_ms=1,is_error=False,num_turns=1,session_id='offline',result='OFFLINE')
-                with patch('providers.cli_path', return_value='offline-claude.exe'), patch('providers.emit'), patch('claude_agent_sdk.ClaudeSDKClient', Client):
+                with patch('providers.cli_path', return_value='offline-claude'), patch('providers.emit'), patch('claude_agent_sdk.ClaudeSDKClient', Client):
                     asyncio.run(claude(cfg, Bridge()))
                 self.assertEqual(len(calls), 1)
                 self.assertEqual(captured['decision']['hookSpecificOutput']['permissionDecision'], 'allow' if approved else 'deny')
@@ -381,7 +381,7 @@ class RegressionTests(unittest.TestCase):
                 client = Client()
                 cfg = {'kind':'research','readonly':True,'project':str(self.project),
                     'artifact_dir':str(self.root / 'artifacts'),'port':8769,'prompt':'offline only'}
-                with patch('providers.cli_path', return_value='offline-claude.exe'), \
+                with patch('providers.cli_path', return_value='offline-claude'), \
                      patch('providers.emit'), patch('claude_agent_sdk.ClaudeSDKClient', return_value=client):
                     with self.assertRaises(RuntimeError) as error:
                         asyncio.run(claude(cfg, None))
@@ -433,7 +433,7 @@ if __name__ == '__main__':
     root.mkdir(parents=True)
     (root/'result.json').write_text(json.dumps({'status':'completed','response':{'verdict':'APPROVED','summary':'OFFLINE STUB','findings':[],'coverage':['stub only'],'limitations':['not a live provider']}}))
 ''',encoding='utf-8')
-        j=self.create(lead='codex'); results=[]; failures=[]
+        j=self.create(lead='codex',execution={'tier':'standard'}); results=[]; failures=[]
         def run():
             try: results.append(self.manager.stage(j,'final_review',provider='claude',lead='codex',packet=str(runner),review_dir=str(self.root/'review')))
             except Exception as exc: failures.append(str(exc))

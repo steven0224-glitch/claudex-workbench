@@ -27,3 +27,12 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+Provider symbols: Simple Icons (CC0), Claude from https://cdn.simpleicons.org/claude; OpenAI from https://github.com/simple-icons/simple-icons/blob/13.21.0/icons/openai.svg. Brand marks belong to their respective owners. SVGs embedded in style.css.
+
+Claude working animation: combined in supplied order from Tenor posts 6554436885102008506 (adithya1) and 14855546217526408320 (Twichy). Second white background removed; timings retained. Sources: https://tenor.com/view/claude-claude-code-thinking-gif-6554436885102008506 and https://tenor.com/view/claude-gif-14855546217526408320
+
+KaTeX 0.18.10 (MIT)
+Source: https://github.com/KaTeX/KaTeX
+Distribution: https://registry.npmjs.org/katex/-/katex-0.18.10.tgz
+Verified npm SHA-512 integrity. Bundled katex.min.js uses MathML-only output; license in KATEX-LICENSE.txt.

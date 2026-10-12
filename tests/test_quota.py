@@ -86,10 +86,13 @@ class ManagerTests(unittest.TestCase):
             self.manager.create(values)
         job = self.manager.create({**values, 'acknowledge_quota': True})
         self.assertTrue(any('한도 경고' in (e.get('text') or '') for e in self.manager.store.events(job=job['id'])))
-        # A typo route skips review, so a Claude-led job never touches the exhausted Codex quota.
-        self.manager.create({**values, 'lead': 'claude'})
-        with self.assertRaises(workflows.QuotaWarning):  # A reviewed job would need Codex.
-            self.manager.create({**values, 'lead': 'claude', 'request': 'Fix a synthetic bug'})
+        # Default collaboration may call Codex even when the typo route skips final review.
+        with self.assertRaises(workflows.QuotaWarning):
+            self.manager.create({**values, 'lead': 'claude'})
+        # Explicitly disabling delegation leaves the typo route with its Claude lead only.
+        self.manager.create({**values, 'lead': 'claude', 'execution': {'subagents': False}})
+        with self.assertRaises(workflows.QuotaWarning):  # Final review still needs Codex.
+            self.manager.create({**values, 'lead': 'claude', 'request': 'Fix a synthetic bug', 'execution': {'subagents': False}})
         restarted = Manager(self.root / 'data', opener=lambda _: None)
         self.assertEqual(restarted.quota_snapshot()['codex']['5h']['status'], 'rejected')
         restarted.store.db.close()
@@ -97,3 +100,33 @@ class ManagerTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class AccountUsageTests(unittest.TestCase):
+    def test_claude_independent_windows_and_missing_data(self):
+        from account_usage import normalize_claude
+        data = {'rate_limits': {'five_hour': {'utilization': 35}, 'seven_day': {'utilization': 79},
+                'limits': [{'kind': 'weekly_scoped', 'percent': 41, 'scope': {'model': {'display_name': 'Fable'}}}]}}
+        self.assertEqual([w['remaining'] for w in normalize_claude(data)['windows']], [65, 21, 59])
+        self.assertEqual([w['remaining'] for w in normalize_claude({})['windows']], [None, None, None])
+
+class ManualQuotaRefreshTests(unittest.TestCase):
+    def test_refresh_keeps_last_value_on_partial_failure_and_serializes(self):
+        import tempfile
+        from unittest.mock import AsyncMock, patch
+        import app
+        with tempfile.TemporaryDirectory() as root:
+            manager = app.Manager(root)
+            manager.note_quota({'source': 'codex', 'windows': [{'window': '7d', 'used_pct': 30, 'resets_at': None, 'status': 'allowed'}]})
+            with patch('app.claude_usage', new=AsyncMock(return_value={'windows': [{'label': '5시간', 'remaining': 65, 'resets_at': None}]})), patch('app.codex', new=AsyncMock(side_effect=RuntimeError('unavailable'))):
+                result = manager.refresh_quota_now()
+            self.assertEqual(result['refreshed'], ['claude'])
+            self.assertEqual(result['failed'], ['codex'])
+            self.assertEqual(manager.quota_snapshot()['codex']['7d']['used_pct'], 30)
+            self.assertEqual(manager.quota_snapshot()['claude']['5h']['used_pct'], 35)
+            manager.quota_refresh_lock.acquire()
+            try:
+                self.assertTrue(manager.refresh_quota_now()['busy'])
+            finally:
+                manager.quota_refresh_lock.release()
+                manager.store.db.close()

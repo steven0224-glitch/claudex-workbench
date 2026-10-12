@@ -1,5 +1,6 @@
-"""Personal Windows workbench. Run start.ps1; all job data stays under .local/."""
+"""Personal local workbench. Run start.sh; all job data stays under .local/."""
 import argparse
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -15,20 +16,26 @@ import stat
 import subprocess
 import sys
 import threading
+import tempfile
 import time
 from urllib.parse import parse_qs, unquote, urlparse
 import uuid
 import webbrowser
 
-from processes import Job, NO_WINDOW, WORKER_SPAWN
+from processes import Job, WORKER_SPAWN
 import workflows
+import maintenance
+from account_usage import claude_usage
+from datetime import datetime
 import science_mcp
 from workflows import canonical, overlaps
-from providers import cli_path, installed_runner, redact, execution_settings
+from providers import cli_path, installed_runner, redact, execution_settings, approval_mode, codex, codex_review_observations
 
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / '.local'
 TERMINAL = {'completed', 'blocked', 'failed', 'interrupted'}
+ORCHESTRATOR_SKILLS = {'claude': Path.home() / '.claude/skills/fable-orchestrator/SKILL.md',
+                       'codex': Path.home() / '.codex/skills/astra-orchestrator/SKILL.md'}
 RISKY = re.compile(r'(^|/)(?:\.github/workflows|migrations?|deploy|schema)(/|\.)|(?:^|/)(?:Dockerfile|.*config\.(?:json|toml|ya?ml))$', re.I)
 
 
@@ -40,8 +47,19 @@ class ReviewBlocked(Exception):
     pass
 
 
+def orchestrator_skill(provider):
+    path = ORCHESTRATOR_SKILLS[provider]
+    try:
+        skill = path.read_text(encoding='utf-8')
+    except OSError as exc:
+        raise RuntimeError(f'오케스트레이터 스킬을 읽지 못했습니다: {path}: {exc}') from exc
+    if not skill.strip() or len(skill) > 30000:
+        raise RuntimeError(f'오케스트레이터 스킬 내용이 비었거나 너무 큽니다: {path}')
+    return skill
+
+
 def git(root, *args, required=True):
-    result = subprocess.run(['git', '-C', str(root), *args], capture_output=True, timeout=30, creationflags=NO_WINDOW)
+    result = subprocess.run(['git', '-C', str(root), *args], capture_output=True, timeout=30)
     if result.returncode and required:
         raise RuntimeError(result.stderr.decode('utf-8', errors='replace').strip())
     return result.stdout if result.returncode == 0 else None
@@ -171,7 +189,7 @@ def download_path(directory, name):
     for ancestor in (declared, *declared.parents):
         info = ancestor.lstat()
         # macOS aliases such as /var -> /private/var are root-owned links directly under /; other users cannot plant them.
-        system_alias = os.name != 'nt' and ancestor.parent == Path('/') and info.st_uid == 0
+        system_alias = ancestor.parent == Path('/') and info.st_uid == 0
         if (stat.S_ISLNK(info.st_mode) and not system_alias) or getattr(info, 'st_file_attributes', 0) & 0x400:
             raise ValueError('연결된 결과 폴더는 사용할 수 없습니다.')
     root = declared.resolve()
@@ -195,6 +213,7 @@ class Store:
         self.db.execute('PRAGMA journal_mode=WAL')
         self.db.executescript('CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY,data TEXT NOT NULL);'
             'CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY AUTOINCREMENT,job TEXT,at REAL,data TEXT NOT NULL);'
+            'CREATE INDEX IF NOT EXISTS events_job_id ON events(job,id);'
             'CREATE TABLE IF NOT EXISTS questions(id TEXT PRIMARY KEY,job TEXT,data TEXT NOT NULL,status TEXT NOT NULL,answer TEXT);')
         self.db.execute("UPDATE questions SET status='expired' WHERE status='pending'")
         self.db.commit()
@@ -226,6 +245,23 @@ class Store:
         with self.lock:
             self.db.execute('INSERT INTO questions VALUES(?,?,?,\'pending\',NULL)', (value['id'], job, self.safe_json(value)))
             self.db.commit()
+
+    def event_page(self, job, after=0, before=0, limit=200):
+        if after < 0 or before < 0 or (after and before):
+            raise ValueError('잘못된 기록 위치입니다.')
+        with self.lock:
+            where, args = 'job=?', [job]
+            if after or before:
+                where += ' AND id' + ('>?' if after else '<?')
+                args.append(after or before)
+            order = 'ASC' if after else 'DESC'
+            rows = list(self.db.execute(f'SELECT id,job,at,data FROM events WHERE {where} ORDER BY id {order} LIMIT ?', (*args, limit + 1)))
+            more = len(rows) > limit
+            rows = rows[:limit]
+            if not after:
+                rows.reverse()
+            events = [{**json.loads(r[3]), 'id': r[0], 'job': r[1], 'at': r[2]} for r in rows]
+            return {'events': events, 'has_older': more if not after else False, 'has_newer': more if after else False}
 
     def safe_json(self, value):
         body = json.dumps(redact(value), ensure_ascii=False)
@@ -262,12 +298,18 @@ class Manager:
         self.data.mkdir(parents=True, exist_ok=True)
         self.store = Store(self.data / 'jobs.sqlite3')
         self.jobs = self.store.jobs()
+        self.limit = maintenance.settings(self).get('limit', limit)
         self.cv = threading.Condition(threading.RLock())
+        self.quota_refresh_lock = threading.Lock()
         self.domains, self.compute, self.workers = {}, set(), {}
         self.cancelled = set()
         self.closing = False
         self.token = secrets.token_urlsafe(32)
         self.store.secrets.add(self.token)
+        native_token = self.data / 'native-token'
+        with os.fdopen(os.open(native_token.with_suffix('.tmp'), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w') as handle:
+            handle.write(self.token)
+        os.replace(native_token.with_suffix('.tmp'), native_token)
         self.nonce = None
         self.opener, self.last_open = opener, 0.0
         self.quota_file = self.data / 'quota.json'
@@ -277,10 +319,25 @@ class Manager:
             self.quota = {}
         if not isinstance(self.quota, dict):
             self.quota = {}
+        if not self.quota_file.exists():
+            rows = self.store.db.execute("SELECT at,data FROM events WHERE json_extract(data,'$.kind')='rate_limit' ORDER BY id DESC LIMIT 100").fetchall()
+            for at, data in reversed(rows):
+                self.note_quota(json.loads(data), seen_at=at)
         for job in self.jobs.values():
             if job['status'] not in TERMINAL:
                 job.update(status='interrupted', error='앱이 종료되어 작업이 중단되었습니다. 상태 확인 후 이어서 실행하세요.')
                 self.store.save(job)
+        for job in self.jobs.values():
+            if job.get('lead') != 'claude':
+                continue
+            known = {e.get('session_id') for e in self.store.events(job=job['id'], kinds=['session'], limit=100)
+                     if e.get('model_source') == 'codex turn_context' and e.get('observed_at') is not None}
+            folders = sorted((self.data / 'runs' / job['id']).glob('review-*'), key=lambda p: p.stat().st_mtime)
+            for folder in folders:
+                for observation in codex_review_observations(folder):
+                    if observation['session_id'] not in known:
+                        self.store.event(job['id'], {'kind': 'session', 'actor': 'codex', 'phase': 'final_review', **observation})
+                        known.add(observation['session_id'])
 
     @property
     def origin(self):
@@ -308,12 +365,14 @@ class Manager:
         with self.cv:
             if fields.get('status') == 'completed':
                 self.interrupted(job['id'])
+                if any(i['status'] == 'pending' for i in job.get('instructions', [])):
+                    raise ReviewBlocked('마지막 단계 중 추가 지시를 받았습니다. 이어서 실행하면 반영 후 다시 확인합니다.')
             job.update(**fields, updated=time.time())
             self.store.save(job)
             self.store.event(job['id'], {'kind': 'status', 'status': job['status'], 'phase': job.get('phase'), 'error': job.get('error')})
             self.cv.notify_all()
 
-    def note_quota(self, event):
+    def note_quota(self, event, seen_at=None):
         source, windows = event.get('source'), event.get('windows')
         if source not in workflows.PROVIDER_NAMES or not isinstance(windows, list):
             return
@@ -321,18 +380,102 @@ class Manager:
             known = self.quota.setdefault(source, {})
             for w in windows:
                 if isinstance(w, dict) and isinstance(w.get('window'), str):
-                    known[w['window']] = {k: w.get(k) for k in ('window', 'used_pct', 'resets_at', 'status')} | {'seen_at': time.time()}
+                    known[w['window']] = {k: w.get(k) for k in ('window', 'used_pct', 'resets_at', 'status')} | {'seen_at': time.time() if seen_at is None else seen_at}
             temp = self.quota_file.with_suffix('.tmp')
             temp.write_text(json.dumps(self.quota), encoding='utf-8')
             os.replace(temp, self.quota_file)
+
+    def refresh_codex_quota(self):
+        # Account metadata only: no model turn, job, or billable API request.
+        try:
+            event = json.loads(asyncio.run(codex({'project': str(self.data), 'port': self.port, 'quota_only': True}, None)))
+            self.note_quota(event)
+            self.store.event('', {'kind': 'quota_updated', 'source': 'codex'})
+        except Exception as exc:
+            self.store.event('', {'kind': 'diagnostic', 'text': 'Codex 한도 조회 실패: ' + str(exc)})
+
+    def refresh_quota_now(self):
+        if not self.quota_refresh_lock.acquire(blocking=False):
+            return {'busy': True, 'refreshed': [], 'failed': []}
+        try:
+            async def collect():
+                return await asyncio.gather(
+                    asyncio.wait_for(claude_usage(self.data), 40),
+                    asyncio.wait_for(codex({'project': str(self.data), 'port': self.port, 'quota_only': True}, None), 40),
+                    return_exceptions=True)
+            values = asyncio.run(collect())
+            refreshed, failed = [], []
+            for provider, value in zip(('claude', 'codex'), values):
+                try:
+                    if isinstance(value, BaseException):
+                        raise ValueError('Usage query unavailable')
+                    if provider == 'codex':
+                        event = json.loads(value)
+                    else:
+                        windows = []
+                        for item in value['windows']:
+                            if item['remaining'] is None:
+                                continue
+                            reset = item.get('resets_at')
+                            reset = datetime.fromisoformat(reset.replace('Z', '+00:00')).timestamp() if isinstance(reset, str) else reset
+                            windows.append({'window': {'5시간': '5h', '주간': '7d', 'Fable 주간': '7d-fable'}[item['label']],
+                                            'used_pct': 100 - item['remaining'], 'resets_at': reset, 'status': 'allowed'})
+                        event = {'source': 'claude', 'windows': windows}
+                    if not event.get('windows'):
+                        raise ValueError('No reported usage')
+                    self.note_quota(event)
+                    refreshed.append(provider)
+                except (ValueError, KeyError, TypeError):
+                    failed.append(provider)
+            self.store.event('', {'kind': 'quota_updated', 'refreshed': refreshed, 'failed': failed})
+            return {'busy': False, 'refreshed': refreshed, 'failed': failed}
+        finally:
+            self.quota_refresh_lock.release()
+
+    def refresh_account_quotas(self):
+        while not self.closing:
+            self.refresh_quota_now()
+            for _ in range(300):
+                if self.closing:
+                    return
+                time.sleep(1)
 
     def quota_snapshot(self):
         with self.cv:
             return {provider: dict(windows) for provider, windows in self.quota.items() if isinstance(windows, dict)}
 
-    def public_jobs(self):
+    def public_jobs(self, summary=False):
         with self.cv:
-            return [dict(job) for job in sorted(self.jobs.values(), key=lambda j: j['created'], reverse=True)]
+            fields = ('id', 'title', 'project', 'status', 'phase', 'lead', 'created', 'updated', 'archived', 'parent_id', 'followup_kind', 'accepted_findings')
+            return [{k: v for k, v in job.items() if not summary or k in fields}
+                    for job in sorted(self.jobs.values(), key=lambda j: j['created'], reverse=True)]
+
+    def archive(self, jid, archived):
+        if type(archived) is not bool:
+            raise ValueError('보관 여부는 참 또는 거짓이어야 합니다.')
+        with self.cv:
+            job = self.jobs[jid]
+            if archived and (job['status'] not in TERMINAL or jid in self.domains):
+                raise ValueError('작업과 중단 처리가 끝난 뒤 보관하세요.')
+            self.update(job, archived=archived)
+        return {'ok': True}
+
+    def guidance(self, job):
+        with self.cv:
+            if job['status'] == 'queued':
+                for jid, domain in self.domains.items():
+                    if jid != job['id'] and overlaps(job['domain'], domain):
+                        return {'text': '같은 프로젝트의 작업이 끝나기를 기다립니다.', 'job': jid, 'action': 'blocking'}
+                return {'text': '실행 자리가 나면 시작합니다.' if len(self.compute) >= self.limit else '작업 시작을 준비하고 있습니다.'}
+            if job['status'] == 'waiting':
+                return {'text': '질문에 답변하면 작업을 이어갑니다.', 'action': 'questions'}
+            if job.get('baseline_changed'):
+                return {'text': '기준 자료가 변경되었습니다. 현재 자료로 새 작업을 준비하세요.', 'action': 'clone'}
+            if job.get('review_stalled'):
+                return {'text': '같은 검토 지적이 반복됐습니다. 지적과 작업 범위를 확인하세요.', 'action': 'review'}
+            if job['status'] in ('blocked', 'failed', 'interrupted'):
+                return {'text': job.get('error') or '작업이 멈췄습니다. 원인을 확인한 뒤 이어서 실행하세요.', 'action': 'recovery'}
+            return {}
 
     def create(self, values, lineage=None):
         request = values.get('request')
@@ -350,11 +493,12 @@ class Manager:
                 any(not isinstance(p, str) or not p or len(p) > 4096 or '\x00' in p or not Path(p).is_absolute() for p in required)):
             raise ValueError('검토 필수 파일은 절대 경로로 최대 100개까지 입력하세요.')
         kind, lead, review = route(kind, request, lead, review)
-        needed = [lead] + ([{'claude': 'codex', 'codex': 'claude'}[lead]] if review != 'none' else [])
+        execution = execution_settings(values.get('execution'))
+        needed = [lead] + ([{'claude': 'codex', 'codex': 'claude'}[lead]] if review != 'none' or execution['subagents'] else [])
         warnings = workflows.quota_warnings(self.quota_snapshot(), needed)
         if warnings and not lineage and values.get('acknowledge_quota') is not True:
             raise workflows.QuotaWarning('한도 경고: ' + ' / '.join(warnings) + '.')
-        execution = execution_settings(values.get('execution'))
+        approval = approval_mode(values.get('approval_mode', 'scoped'))
         now = time.time()
         job = {'id': uuid.uuid4().hex, 'request': request.strip(), 'title': request.strip().splitlines()[0][:70],
             'project': project, 'domain': domain, 'kind': kind, 'lead': lead, 'review': review, 'required_files': list(dict.fromkeys(required)),
@@ -362,13 +506,15 @@ class Manager:
             'created': now, 'updated': now, 'session_id': None, 'plan': '', 'result': '', 'error': None,
             'plan_approved': False, 'work_done': False, 'resuming': False}
         job['execution'] = execution
+        job['approval_mode'] = approval
         job['limits'] = workflows.limits(values.get('limits'))
         if lineage:
             job.update(lineage)
         with self.cv:
+            if self.closing: raise ValueError('서버가 종료 중입니다. 작업실을 다시 여세요.')
             self.jobs[job['id']] = job
             self.store.save(job)
-        self.store.event(job['id'], {'kind': 'route', 'actor': 'host', 'text': f"{kind} → {lead}; 검토: {review}. 직접 지정한 담당자는 우선 적용됩니다."})
+        self.store.event(job['id'], {'kind': 'route', 'actor': 'host', 'text': f"{kind} → {lead}; 티어: {execution['tier']}; 검토: {review}; 초반 분담: {'켜짐' if execution['subagents'] else '꺼짐'}. 직접 지정한 담당자는 우선 적용됩니다."})
         if warnings:
             self.store.event(job['id'], {'kind': 'diagnostic', 'actor': 'host', 'text': '시작 시점 한도 경고를 확인하고 진행했습니다: ' + ' / '.join(warnings)})
         self.launch(job)
@@ -402,13 +548,16 @@ class Manager:
             return None
         return verdict if verdict.get('verdict') == 'REVISE' or job.get('review_invalidated') else None
 
-    def resume(self, jid, extend_review=False):
+    def resume(self, jid, extend_review=False, approval=None, execution=None):
         with self.cv:
+            if self.closing: raise ValueError('서버가 종료 중입니다. 작업실을 다시 여세요.')
             job = self.jobs[jid]
             if job['status'] not in ('interrupted', 'failed', 'blocked') or jid in self.domains:
                 raise ValueError('아직 중단 처리가 끝나지 않았거나 이어서 실행할 수 없는 상태입니다.')
             if job.get('review_stalled'):
                 raise ValueError('동일 지적이 반복됐습니다. 원인과 작업 범위를 다시 정해야 합니다.')
+            selected_approval = approval_mode(approval) if approval is not None else None
+            selected_execution = execution_settings(execution) if execution is not None else None
             limit = job.get('final_review_limit', 2)
             if extend_review:
                 verdict = self.extension_review(job)
@@ -418,8 +567,12 @@ class Manager:
                 job['extension_pending'] = True
             elif job.get('final_review_count', 0) >= limit and not job.get('extension_pending') and (job.get('pending_final_review') or {}).get('verdict', {}).get('verdict') != 'APPROVED':
                 raise ValueError('검토 한도에 도달했습니다. 추가 검토를 선택하세요.' if self.extension_review(job) is not None else '검토 한도에 도달했습니다. 막힌 원인과 범위를 확인하고 새 작업을 시작하세요.')
+            if selected_approval is not None:
+                job['approval_mode'] = selected_approval
+            if selected_execution is not None:
+                job['execution'] = selected_execution
             self.cancelled.discard(jid)
-            self.update(job, status='queued', error=None, resuming=True)
+            self.update(job, status='queued', error=None, resuming=True, archived=False)
         self.launch(job)
 
     def interrupted(self, jid):
@@ -465,6 +618,9 @@ class Manager:
     def stage(self, job, phase, prompt='', **extra):
         jid = job['id']
         self.interrupted(jid)
+        execution = execution_settings(job.get('execution'))
+        actor = extra.get('provider', job['lead'])
+        skill = orchestrator_skill(actor) if execution['tier'] == 'orchestrated' else ''
         cap = job.get('limits', {})
         if cap.get('calls') and job.get('stage_calls', 0) >= cap['calls']:
             raise ReviewBlocked('설정한 단계 호출 한도에 도달했습니다. 한도를 조정하거나 후속 작업으로 이어가세요.')
@@ -477,26 +633,27 @@ class Manager:
         folder = self.data / 'runs' / jid
         artifacts = folder / 'artifacts'
         artifacts.mkdir(parents=True, exist_ok=True)
-        cfg = {'provider': actor, 'project': job['project'], 'kind': job['kind'],
-            'mode': 'review' if phase.endswith('review') else 'work', 'prompt': prompt,
-            'user_request': job['request'],
+        scratch = Path(tempfile.gettempdir()) / ('claudex-analysis-' + jid)
+        scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with self.cv:
+            instructions = [dict(i) for i in job.get('instructions', [])]
+            context = workflows.instruction_context({'instructions': instructions})
+        cfg = {'approval_mode': job.get('approval_mode', 'manual'), 'scratch_dir': str(scratch), 'provider': actor, 'project': job['project'], 'kind': job['kind'],
+            'mode': 'review' if phase.endswith('review') else 'work', 'prompt': prompt + context,
+            'user_request': job['request'] + context,
             'readonly': phase == 'plan' or (job['kind'] != 'code' and not job['allow_edit']),
             'session_id': job.get('session_id'), 'artifact_dir': str(artifacts), 'port': self.port,
             'runner': os.environ.get('CLAUDEX_RUNNER'), **extra}
-        execution = execution_settings(job.get('execution'))
-        cfg.update(execution=execution, **execution[actor], subagents=execution['subagents'] and phase == 'work')
+        cfg.update(execution=execution, **execution[actor], orchestrator_skill=skill,
+                   subagents=execution['subagents'] and (phase == 'work' or execution['tier'] == 'orchestrated'))
         self.store.event(jid, {'kind': 'execution', 'actor': actor, 'phase': phase,
-            'model': cfg['model'], 'effort': cfg['effort'], 'subagents': cfg['subagents']})
+            'model': cfg['model'], 'effort': cfg['effort'], 'subagents': cfg['subagents'] and cfg['mode'] != 'review',
+            'review_coordination': cfg['subagents'] and cfg['mode'] == 'review'})
         env = os.environ.copy()
         for key in ('ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'CLAUDECODE'):
             env.pop(key, None)
         env['PYTHONIOENCODING'] = 'utf-8'
-        # Windows venv python.exe is a redirector. Launch the actual interpreter inside the job.
         interpreter = sys.executable
-        if os.name == 'nt':
-            interpreter = getattr(sys, '_base_executable', sys.executable)
-            if sys.prefix != sys.base_prefix:
-                env['PYTHONPATH'] = str(Path(sys.prefix) / 'Lib/site-packages') + os.pathsep + env.get('PYTHONPATH', '')
         containment = Job()
         stderr, proc = None, None
         result, failure, cleaned, assigned = None, None, False, False
@@ -513,6 +670,13 @@ class Manager:
             cfg['expected_pid'] = proc.pid
             proc.stdin.write(json.dumps(cfg, ensure_ascii=False) + '\n')
             proc.stdin.flush()
+            if phase == 'work':
+                with self.cv:
+                    delivered = {i['id'] for i in instructions}
+                    for item in job.get('instructions', []):
+                        if item['id'] in delivered and item['status'] == 'pending':
+                            item.update(status='delivered', phase=phase, delivered_at=time.time())
+                    self.store.save(job)
             for line in proc.stdout:
                 with self.cv:
                     self.workers[jid].update(last_output=time.monotonic(), seen_output=True)
@@ -589,7 +753,7 @@ class Manager:
             'limitation_count': len(before['limitations']) + len(after['limitations'])}
         body = '# Independent review packet\n\n## Full evidence (read as needed)\n' + '\n'.join(map(str, (full_manifest, full_proof, full_plan)))
         body += '\nThe inline evidence is bounded to 180 KB; manifests, work order and proof files retain full content. Missing inspected coverage must be reported as a limitation.\n'
-        body += '\n## Original request\n' + job['request'] + '\n\n## Constraints\n' \
+        body += '\n## Original request\n' + job['request'] + workflows.instruction_context(job) + '\n\n## Constraints\n' \
             + 'Read applicable project rules directly. Use local supplied evidence only; do not search for new literature. ' \
             + 'Do not run tests, edit, or delegate. Check actual artifacts and source files, not implementer self-assessment. ' \
             + 'Report unsupported claims. Approval means no material issue found in the stated coverage.\n\n' \
@@ -668,6 +832,11 @@ class Manager:
                     else:
                         job['work_done'] = False
                     self.store.save(job)
+            if pending and any(i['status'] == 'pending' for i in job.get('instructions', [])):
+                job['pending_final_review'] = None
+                job['review_invalidated'] = True
+                pending = None
+                self.store.save(job)
             if pending:
                 report = (artifacts / 'result.md').read_bytes().decode('utf-8')
                 matches = review_fingerprint(current, report) == pending['fingerprint']
@@ -732,6 +901,15 @@ class Manager:
                 job['result'] = self.stage(job, 'work', prompt)
                 (artifacts / 'result.md').write_bytes(job['result'].encode('utf-8'))
                 job['work_done'] = True
+                self.store.save(job)
+            while any(i['status'] == 'pending' for i in job.get('instructions', [])):
+                job['work_done'] = False
+                self.store.save(job)
+                job['result'] = self.stage(job, 'work', '이전 단계 결과를 확인하고 추가 지시를 반영하세요. 완료된 작업을 반복하지 말고 원래 요청 형식의 최종 결과 전체를 반환하세요.\n\n이전 결과:\n' + excerpt(job.get('result', ''), 48000))
+                (artifacts / 'result.md').write_bytes(job['result'].encode('utf-8'))
+                job['work_done'] = True
+                job['pending_final_review'] = None
+                job['final_feedback'] = None
                 self.store.save(job)
             after = snapshot(job['domain'], folder / 'final-copies')
             self.observe(job, before, after, artifacts)
@@ -828,7 +1006,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Cache-Control', 'no-store')
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.send_header('Referrer-Policy', 'no-referrer')
-        self.send_header('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+        self.send_header('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; frame-src 'self' blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
         if length is not None:
             self.send_header('Content-Length', str(length))
         if self.close_connection:
@@ -856,14 +1034,32 @@ class Handler(BaseHTTPRequestHandler):
             path = unquote(url.path)
             self.boundary(auth=path.startswith('/api/') and path != '/api/health')
             if path == '/api/health':
-                return self.reply({'app': 'claudex-workbench', 'version': '0.1.0'})
-            if path in ('/', '/app.js', '/workflow.js', '/style.css', '/glass.js', '/liquidglass.js'):
+                return self.reply({'app': 'claudex-workbench', 'version': '0.2.0'})
+            if path == '/api/storage':
+                return self.reply(maintenance.storage(self.manager))
+            if path == '/api/maintenance':
+                return self.reply({'backups': maintenance.backups(self.manager), 'settings': maintenance.settings(self.manager)})
+            if path == '/api/diagnostics':
+                return self.reply(maintenance.diagnostics(self.manager, parse_qs(url.query).get('project', [''])[0]))
+            if path == '/api/search':
+                return self.reply(maintenance.search(self.manager, parse_qs(url.query).get('q', [''])[0]))
+            if path == '/api/native/status':
+                return self.reply(maintenance.native_status(self.manager))
+            if re.fullmatch(r'/api/jobs/[a-f0-9]{32}/compare', path):
+                return self.reply(workflows.compare(self.manager, path.split('/')[3], parse_qs(url.query).get('other', [''])[0]))
+            if re.fullmatch(r'/api/jobs/[a-f0-9]{32}/source', path):
+                file = workflows.source_file(self.manager, path.split('/')[3], parse_qs(url.query).get('path', [''])[0])
+                data = file.read_bytes()
+                self.headers_out(200, 'application/octet-stream', len(data), file.name)
+                self.wfile.write(data)
+                return
+            if path in ('/', '/app.js', '/workflow.js', '/style.css', '/glass.js', '/liquidglass.js', '/maintenance.js', '/katex.min.js', '/print.css', '/native-document.html', '/native-document.js', '/native-document.css'):
                 filename = 'index.html' if path == '/' else path[1:]
                 data = (ROOT / 'static' / filename).read_bytes()
                 self.headers_out(200, mimetypes.guess_type(filename)[0] or 'text/plain', len(data))
                 self.wfile.write(data)
             elif path == '/api/jobs':
-                self.reply({'jobs': self.manager.public_jobs(), 'questions': self.manager.store.questions(), 'limit': self.manager.limit,
+                self.reply({'jobs': self.manager.public_jobs(summary=parse_qs(url.query).get('summary') == ['1']), 'questions': self.manager.store.questions(), 'limit': self.manager.limit,
                     'providers': {p: bool(cli_path(p)) for p in ('claude', 'codex')},
                     'quota': workflows.quota_summary(self.manager.quota_snapshot())})
             elif re.fullmatch(r'/api/jobs/[a-f0-9]{32}/(workflow|changes|evidence)', path):
@@ -876,12 +1072,32 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     self.reply({'findings': workflows.findings(self.manager, jid), 'usage': workflows.usage(self.manager, jid),
                         'parent': job.get('parent_id'), 'children': [{'id': j['id'], 'title': j['title'], 'status': j['status'], 'kind': j.get('followup_kind'), 'accepted_findings': j.get('accepted_findings', [])} for j in self.manager.public_jobs() if j.get('parent_id') == jid]})
+            elif re.fullmatch(r'/api/jobs/[a-f0-9]{32}/(history|export)', path):
+                _, _, _, jid, action = path.split('/')
+                if jid not in self.manager.jobs:
+                    raise ValueError('없는 작업입니다.')
+                query = parse_qs(url.query)
+                if action == 'history':
+                    self.reply(self.manager.store.event_page(jid, before=int(query.get('before', ['0'])[0])))
+                else:
+                    format = query.get('format', ['zip'])[0]
+                    data, mime = workflows.export_result(self.manager, jid, format)
+                    self.headers_out(200, mime, len(data), 'claudex-' + jid[:8] + '.' + format)
+                    self.wfile.write(data)
             elif re.fullmatch(r'/api/jobs/[a-f0-9]{32}', path):
                 jid = path.rsplit('/', 1)[-1]
                 job = self.manager.jobs[jid]
                 directory = self.manager.data / 'runs' / jid / 'artifacts'
-                self.reply({'job': dict(job), 'extend_available': self.manager.extension_review(job) is not None, 'events': self.manager.store.events(job=jid, limit=10000),
-                    'questions': self.manager.store.questions(jid), 'artifacts': [p.name for p in directory.iterdir() if p.is_file()] if directory.exists() else []})
+                query = parse_qs(url.query)
+                metadata = {'job': dict(job), 'extend_available': self.manager.extension_review(job) is not None,
+                    'questions': self.manager.store.questions(jid), 'artifacts': sorted(p.name for p in directory.iterdir() if p.is_file()) if directory.exists() else [],
+                    'guidance': self.manager.guidance(job)}
+                if query.get('paged') == ['1']:
+                    version = hashlib.sha256(json.dumps(metadata, sort_keys=True).encode()).hexdigest()
+                    page = self.manager.store.event_page(jid, after=int(query.get('after', ['0'])[0]))
+                    self.reply({**({} if query.get('version') == [version] else metadata), **page, 'version': version})
+                else:
+                    self.reply({**metadata, 'events': self.manager.store.events(job=jid, limit=10000)})
             elif path.startswith('/api/artifacts/'):
                 bits = path.split('/', 4)
                 if len(bits) != 5 or not re.fullmatch('[a-f0-9]{32}', bits[3]) or bits[3] not in self.manager.jobs:
@@ -943,14 +1159,42 @@ class Handler(BaseHTTPRequestHandler):
                     self.reply(self.manager.create(values), 201)
                 except workflows.QuotaWarning as exc:
                     self.reply({'error': str(exc), 'quota_warning': True}, 409)
+            elif path == '/api/quota/refresh':
+                result = self.manager.refresh_quota_now()
+                self.reply({**result, 'quota': workflows.quota_summary(self.manager.quota_snapshot())})
+            elif path == '/api/storage/preview':
+                self.reply(maintenance.storage_preview(self.manager, values.get('selected')))
+            elif path == '/api/storage/cleanup':
+                self.reply(maintenance.storage_cleanup(self.manager, values.get('selected'), values.get('fingerprint')))
+            elif path == '/api/backup':
+                self.reply(maintenance.backup(self.manager, values.get('preferences')))
+            elif path == '/api/backup/inspect':
+                self.reply(maintenance.inspect_backup(self.manager, values.get('name')))
+            elif path == '/api/backup/restore':
+                self.reply(maintenance.restore(self.manager, values.get('name')))
+            elif path == '/api/native/notifications':
+                enabled = values.get('enabled')
+                if type(enabled) is not bool: raise ValueError('알림 설정은 참 또는 거짓입니다.')
+                self.reply(maintenance.settings(self.manager, {'native_notifications': enabled}))
+            elif path == '/api/native/shutdown':
+                with self.manager.cv:
+                    maintenance.idle(self.manager)
+                    self.manager.closing = True
+                self.reply({'ok': True})
+                threading.Thread(target=self.server.shutdown, daemon=True).start()
             elif path == '/api/settings':
                 limit = values.get('limit')
                 if type(limit) is not int or not 1 <= limit <= 4:
                     raise ValueError('동시 실행 한도는 1~4입니다.')
                 with self.manager.cv:
                     self.manager.limit = limit
+                    maintenance.settings(self.manager, {'limit': limit})
                     self.manager.cv.notify_all()
                 self.reply({'limit': limit})
+            elif re.fullmatch(r'/api/jobs/[a-f0-9]{32}/instruction', path):
+                self.reply(workflows.instruct(self.manager, path.split('/')[3], values))
+            elif re.fullmatch(r'/api/jobs/[a-f0-9]{32}/archive', path):
+                self.reply(self.manager.archive(path.split('/')[3], values.get('archived')))
             elif re.fullmatch(r'/api/jobs/[a-f0-9]{32}/(decision|followup|restore|limits|science)', path):
                 _, _, _, jid, action = path.split('/')
                 if action == 'science':
@@ -975,9 +1219,9 @@ class Handler(BaseHTTPRequestHandler):
                 if action == 'stop':
                     self.manager.stop(jid)
                 elif action == 'resume':
-                    self.manager.resume(jid)
+                    self.manager.resume(jid, approval=values.get('approval_mode'), execution=values.get('execution'))
                 elif action == 'extend-review':
-                    self.manager.resume(jid, extend_review=True)
+                    self.manager.resume(jid, extend_review=True, approval=values.get('approval_mode'), execution=values.get('execution'))
                 else:
                     qid, answer = values.get('question'), values.get('answer')
                     if not isinstance(qid, str) or not isinstance(answer, dict):
@@ -1020,6 +1264,8 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
+    if sys.platform != 'darwin':
+        raise SystemExit('Claudex Workbench requires macOS.')
     parser = argparse.ArgumentParser()
     parser.add_argument('--port', type=int, default=8769)
     parser.add_argument('--open', action='store_true')
@@ -1032,9 +1278,12 @@ def main():
     server.daemon_threads = True
     server.manager = manager
     threading.Thread(target=manager.watchdog, daemon=True).start()
+    threading.Thread(target=maintenance.auto_backup, args=(manager,), daemon=True).start()
+    threading.Thread(target=manager.refresh_account_quotas, daemon=True).start()
+    threading.Thread(target=science_mcp.mailbox_worker, args=(manager,), daemon=True).start()
     if args.open:
         manager.reopen()
-    print(f'Claudex Workbench: {manager.origin} (pair using {"start.ps1" if os.name == "nt" else "start.sh"})', flush=True)
+    print(f'Claudex Workbench: {manager.origin} (pair using start.sh)', flush=True)
     try:
         server.serve_forever()
     finally:
@@ -1042,8 +1291,7 @@ def main():
         with manager.cv:
             manager.cv.notify_all()
         server.server_close()
-        # Windows: the process-held Job Object closes on process exit and contains all descendants.
-        # POSIX: workers watch their parent (processes.exit_with_parent) and kill their own tree.
+        # macOS: workers watch their parent (processes.exit_with_parent) and kill their own tree.
 
 
 if __name__ == '__main__':

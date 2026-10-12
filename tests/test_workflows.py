@@ -14,6 +14,90 @@ import workflows
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_history_pages_do_not_skip_events_and_archive_survives_reload(self):
+        for i in range(455):
+            self.manager.store.event(self.jid, {'kind': 'message', 'text': str(i)})
+        all_events = self.manager.store.events(job=self.jid, limit=1000)
+        page = self.manager.store.event_page(self.jid)
+        self.assertEqual(len(page['events']), 200)
+        self.assertTrue(page['has_older'])
+        loaded = list(page['events'])
+        while page['has_older']:
+            page = self.manager.store.event_page(self.jid, before=page['events'][0]['id'])
+            loaded = page['events'] + loaded
+        self.assertEqual(loaded, all_events)
+        forward = self.manager.store.event_page(self.jid, after=all_events[0]['id'])
+        self.assertTrue(forward['has_newer'])
+        self.assertEqual(forward['events'], all_events[1:201])
+        with self.assertRaises(ValueError):
+            self.manager.store.event_page(self.jid, after=1, before=2)
+        self.job['status'] = 'running'
+        with self.assertRaises(ValueError):
+            self.manager.archive(self.jid, True)
+        self.job['status'] = 'blocked'
+        self.manager.domains[self.jid] = self.job['domain']
+        with self.assertRaises(ValueError):
+            self.manager.archive(self.jid, True)
+        self.manager.domains.clear()
+        self.manager.archive(self.jid, True)
+        self.assertTrue(self.manager.store.jobs()[self.jid]['archived'])
+        self.manager.archive(self.jid, False)
+        self.assertFalse(self.manager.store.jobs()[self.jid]['archived'])
+        self.assertNotIn('result', self.manager.public_jobs(summary=True)[0])
+
+    def test_export_preserves_result_decisions_and_source_limits(self):
+        import io
+        import zipfile
+        key = self.event()
+        workflows.decide(self.manager, self.jid, {'key': key, 'decision': 'defer', 'reason': '자료 확인 대기'})
+        self.job.update(result='합성 결과\n[출처](https://example.org/paper)', review_invalidated=True,
+                        required_files=[str(self.project / 'sample.md')])
+        raw, mime = workflows.export_result(self.manager, self.jid)
+        self.assertEqual(mime, 'application/zip')
+        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+            self.assertEqual(set(archive.namelist()), {'report.md', 'reviews.json', 'decisions.json', 'sources.json'})
+            report = archive.read('report.md').decode()
+            self.assertIn(self.job['result'], report)
+            self.assertIn('자료 확인 대기', report)
+            self.assertIn('검토 무효화: True', report)
+            self.assertNotIn(self.manager.token, report)
+            self.assertEqual(json.loads(archive.read('sources.json'))['reported_links'], ['https://example.org/paper'])
+        with self.assertRaises(ValueError):
+            workflows.export_result(self.manager, self.jid, '../bad')
+
+    def test_workspace_http_paging_export_and_archive_require_auth(self):
+        import threading
+        from urllib.error import HTTPError
+        from urllib.request import Request, urlopen
+        from app import Handler, ThreadingHTTPServer
+        server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.manager.port = server.server_address[1]
+        server.manager = self.manager
+        thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
+        base = '/api/jobs/' + self.jid
+        def get(path, body=None, auth=True):
+            headers = {'Origin': self.manager.origin, 'Content-Type': 'application/json'}
+            if auth: headers['Authorization'] = 'Bearer ' + self.manager.token
+            data = None if body is None else json.dumps(body).encode()
+            return urlopen(Request(self.manager.origin + path, data=data, headers=headers), timeout=3)
+        try:
+            for path, body in [(base+'/export', None), (base+'/history', None), (base+'/archive', {'archived': True})]:
+                with self.assertRaises(HTTPError) as error: get(path, body, False)
+                self.assertEqual(error.exception.code, 403)
+                error.exception.close()
+            with get(base+'?paged=1') as response: first = json.load(response)
+            with get(base+'?paged=1&after='+str(first['events'][-1]['id'])+'&version='+first['version']) as response: second = json.load(response)
+            self.assertNotIn('job', second)
+            self.assertEqual(second['events'], [])
+            with get(base+'/archive', {'archived': True}) as response: self.assertTrue(json.load(response)['ok'])
+            with get(base+'/export?format=md') as response: self.assertIn(self.job['request'], response.read().decode())
+            other = self.manager.create({'project': str(self.project), 'request': 'Another synthetic job'})
+            self.manager.domains[self.jid] = self.job['domain']
+            self.assertEqual(self.manager.guidance(other)['job'], self.jid)
+        finally:
+            self.manager.domains.clear()
+            server.shutdown(); server.server_close(); thread.join(timeout=3)
+
     def test_science_status_and_launch_failures(self):
         with patch.object(Path, 'is_file', return_value=False):
             self.assertEqual(workflows.science_app('status')['state'], 'missing')
@@ -137,6 +221,54 @@ class WorkflowTests(unittest.TestCase):
         self.manager.workers[self.jid]={'started':now-11,'last_output':now,'seen_output':True}
         stopped=[]; self.manager.stop=lambda jid,reason:stopped.append((jid,reason))
         self.manager.check_timeouts(now);self.assertEqual(stopped[0][0],self.jid)
+
+    def test_instruction_delivery_completion_and_source_compare_boundaries(self):
+        import io
+        from unittest.mock import MagicMock
+        job = self.job
+        job.update(status='running', review='none')
+        workflows.instruct(self.manager, self.jid, {'text': 'Synthetic additional direction'})
+        self.assertEqual(self.manager.store.jobs()[self.jid]['instructions'][0]['status'], 'pending')
+        for text in ('', None, 'x'*4001):
+            with self.assertRaises(ValueError): workflows.instruct(self.manager, self.jid, {'text': text})
+        proc = MagicMock(pid=12345, returncode=0)
+        received = []
+        proc.stdin = io.StringIO()
+        proc.stdout = io.StringIO(json.dumps({'kind':'result','text':'Synthetic result'})+'\n')
+        original_write = proc.stdin.write
+        proc.stdin.write = lambda value: received.append(json.loads(value)) or original_write(value)
+        with patch('app.subprocess.Popen', return_value=proc), patch('app.Job'), patch('app.git', return_value=None):
+            self.manager.run(job)
+        self.assertEqual(job['status'], 'completed', job.get('error'))
+        self.assertIn('Synthetic additional direction', received[0]['prompt'])
+        self.assertIn('Synthetic additional direction', received[0]['user_request'])
+        self.assertEqual(job['instructions'][0]['status'], 'delivered')
+        self.assertTrue(received[0]['readonly'])
+        with self.assertRaises(ValueError): workflows.instruct(self.manager, self.jid, {'text':'after completion'})
+        job['status'] = 'running'
+        workflows.instruct(self.manager, self.jid, {'text': 'Late direction'})
+        with self.assertRaises(ReviewBlocked): self.manager.update(job, status='completed')
+        job['status'] = 'blocked'
+        with patch('app.subprocess.Popen', side_effect=RuntimeError('Synthetic worker failure')), patch('app.Job'), patch('app.git', return_value=None):
+            self.manager.run(job)
+        self.assertEqual(job['status'], 'failed')
+        self.assertFalse(job['work_done'])
+        job['status'] = 'blocked'
+        child = workflows.followup(self.manager,self.jid,{'purpose':'supplement'})
+        self.manager.jobs[child['id']]['result'] = 'Synthetic amended result'
+        compared = workflows.compare(self.manager,child['id'],self.jid)
+        self.assertIn('+Synthetic amended result',compared['diff'])
+        self.assertEqual(compared['before']['id'],self.jid)
+        stranger = self.manager.create({'project':str(self.project),'request':'Unrelated synthetic job'})
+        with self.assertRaises(ValueError): workflows.compare(self.manager,child['id'],stranger['id'])
+        source = self.project/'source.txt'; source.write_text('Allowed source')
+        outside = self.root/'outside.txt'; outside.write_text('Outside source')
+        self.assertEqual(workflows.source_file(self.manager,self.jid,'source.txt'),source.resolve())
+        with self.assertRaises(ValueError): workflows.source_file(self.manager,self.jid,str(outside))
+        (self.project/'alias.txt').symlink_to(outside)
+        with self.assertRaises(ValueError): workflows.source_file(self.manager,self.jid,'alias.txt')
+        job['required_files']=[str(outside)]
+        self.assertEqual(workflows.source_file(self.manager,self.jid,str(outside)),outside.resolve())
 
     def test_usage_keeps_provider_reports_without_double_count(self):
         for count in (100,200): self.manager.store.event(self.jid,{'kind':'usage','actor':'codex','usage':{'total':{'totalTokens':count}}})

@@ -1,5 +1,4 @@
 """Offline boundary/state checks. Stubbed provider results here are not live-model proof."""
-import ctypes
 import io
 import json
 import os
@@ -16,34 +15,7 @@ from urllib.request import Request, urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app import Manager, Handler, ThreadingHTTPServer, project_domain, overlaps, snapshot, delta, download_path, route, observed_level
-from processes import Job
 from providers import redact
-
-
-def alive(pid):
-    api = ctypes.WinDLL('kernel32', use_last_error=True)
-    api.OpenProcess.restype = ctypes.c_void_p
-    api.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
-    api.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
-    api.CloseHandle.argtypes = [ctypes.c_void_p]
-    handle = api.OpenProcess(0x1000, False, pid)
-    if not handle:
-        return False
-    code = ctypes.c_ulong()
-    try:
-        return bool(api.GetExitCodeProcess(handle, ctypes.byref(code))) and code.value == 259
-    finally:
-        api.CloseHandle(handle)
-
-
-def contained_child(job):
-    worker = subprocess.Popen([sys.executable, __file__, '--worker'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, creationflags=0x08000000)
-    job.assign(worker.pid)
-    worker.stdin.write('start\n')
-    worker.stdin.flush()
-    pid = int(worker.stdout.readline())
-    worker.wait(timeout=10)
-    return pid
 
 
 class WorkbenchTests(unittest.TestCase):
@@ -237,34 +209,7 @@ class WorkbenchTests(unittest.TestCase):
     def test_secret_shaped_fields_are_redacted(self):
         self.assertEqual(redact({'api_key': 'value', 'usage': {'input_tokens': 42}}), {'api_key': '[redacted]', 'usage': {'input_tokens': 42}})
 
-    @unittest.skipUnless(os.name == 'nt', 'Windows-only containment')
-    def test_detached_process_stop_and_backend_crash(self):
-        job = Job()
-        try:
-            pid = contained_child(job)
-            self.assertTrue(alive(pid))
-            job.terminate()
-            self.assertEqual(job.active(), 0)
-            self.assertFalse(alive(pid))
-        finally:
-            job.close()
-        parent = subprocess.Popen([sys.executable, __file__, '--crash'], stdout=subprocess.PIPE, text=True, creationflags=0x08000000)
-        child = int(parent.stdout.readline())
-        parent.wait(timeout=10)
-        deadline = time.monotonic() + 5
-        while alive(child) and time.monotonic() < deadline: time.sleep(.02)
-        self.assertFalse(alive(child))
 
 
 if __name__ == '__main__':
-    if '--worker' in sys.argv:
-        assert sys.stdin.readline().strip() == 'start'
-        child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(300)'], creationflags=0x00000008, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        print(child.pid, flush=True)
-    elif '--crash' in sys.argv:
-        root = Job(); root.assign(os.getpid())
-        nested = Job()
-        print(contained_child(nested), flush=True)
-        os._exit(17)
-    else:
-        unittest.main()
+    unittest.main()

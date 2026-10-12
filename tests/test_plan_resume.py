@@ -78,7 +78,7 @@ class PlanResumeTests(unittest.TestCase):
         self.assertEqual([r['path'] for r in report['files']], paths)
         self.assertTrue(all(r.get('error') for r in report['files']))
 
-    def test_empty_codex_home_matches_profile_and_timeout_kills_worker(self):
+    def test_empty_codex_home_keeps_native_settings_and_timeout_kills_worker(self):
         home = self.root / 'home'
         (home / '.codex').mkdir(parents=True)
         (home / '.codex/claudex-review.config.toml').write_text('', encoding='utf-8')
@@ -88,7 +88,8 @@ class PlanResumeTests(unittest.TestCase):
         runner = SimpleNamespace(cli_prefix=lambda *_a: ['synthetic-codex'])
         with patch.dict('os.environ', {'CODEX_HOME': ''}), patch.object(Path, 'home', return_value=home), patch('providers.emit'), patch('providers.cli_path', return_value='fixture'), patch('providers.asyncio.create_subprocess_exec', spawn):
             error = asyncio.run(providers.review_preflight(cfg, runner))
-        self.assertEqual(spawn.call_args.args[:3], ('synthetic-codex', '-p', 'claudex-review'))
+        self.assertEqual(spawn.call_args.args[:2], ('synthetic-codex', 'sandbox'))
+        self.assertNotIn('claudex-review', spawn.call_args.args)
         self.assertIn('120초', error)
         proc.kill.assert_called_once()
         proc.wait.assert_awaited_once()

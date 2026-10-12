@@ -1,0 +1,96 @@
+{
+  "fill": {
+    "solid": "extended-srgb:0,0,0,0"
+  },
+  "groups": [
+    {
+      "name": "02 · Original-style textured emblem",
+      "layers": [
+        {
+          "name": "02 · Original-style textured emblem",
+          "image-name": "Emblem.png",
+          "blend-mode": "normal",
+          "fill": "automatic",
+          "glass": false,
+          "position": {
+            "scale": 0.62,
+            "translation-in-points": [
+              -10,
+              -17
+            ]
+          }
+        }
+      ],
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0
+      },
+      "specular": false,
+      "translucency": {
+        "enabled": false,
+        "value": 0
+      }
+    },
+    {
+      "name": "03 · Continuous teal connection",
+      "layers": [
+        {
+          "name": "03 · Continuous teal connection",
+          "image-name": "Teal-Connection.svg",
+          "blend-mode": "normal",
+          "fill": "automatic",
+          "glass": false,
+          "position": {
+            "scale": 0.62,
+            "translation-in-points": [
+              -10,
+              -17
+            ]
+          }
+        }
+      ],
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0
+      },
+      "specular": false,
+      "translucency": {
+        "enabled": false,
+        "value": 0
+      }
+    },
+    {
+      "name": "01 · Reflective backplate",
+      "layers": [
+        {
+          "name": "01 · Reflective backplate",
+          "image-name": "Backplate.png",
+          "blend-mode": "normal",
+          "fill": "automatic",
+          "glass": false,
+          "position": {
+            "scale": 0.84,
+            "translation-in-points": [
+              0,
+              0
+            ]
+          }
+        }
+      ],
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0
+      },
+      "specular": false,
+      "translucency": {
+        "enabled": false,
+        "value": 0
+      }
+    }
+  ],
+  "supported-platforms": {
+    "squares": [
+      "macOS"
+    ]
+  }
+}

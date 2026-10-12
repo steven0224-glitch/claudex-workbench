@@ -1,4 +1,4 @@
-"""POSIX process containment checks; synthetic sleep processes only."""
+"""macOS process containment checks; synthetic sleep processes only."""
 import os
 from pathlib import Path
 import subprocess
@@ -25,8 +25,7 @@ def wait_dead(pid, seconds=5):
     return not alive(pid)
 
 
-@unittest.skipIf(os.name == 'nt', 'POSIX-only containment')
-class PosixContainmentTests(unittest.TestCase):
+class MacContainmentTests(unittest.TestCase):
     def test_stop_kills_worker_and_detached_grandchild(self):
         worker = subprocess.Popen([sys.executable, __file__, '--worker'], stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, text=True, **WORKER_SPAWN)

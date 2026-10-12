@@ -20,15 +20,32 @@ def setup(manager):
                 f.write(secrets.token_urlsafe(32))
         token = path.read_text(encoding='utf-8').strip()
         manager.store.secrets.add(token)
-        return {'name': 'claudex-handoff', 'command': sys.executable,
+        config = {'name': 'workbench-handoff', 'command': sys.executable,
                 'args': [str(Path(__file__).resolve())],
                 'env': {'CLAUDEX_SCIENCE_TOKEN': token, 'CLAUDEX_URL': manager.origin}}
+        runtime = Path.home() / '.claude-science/conda/envs/claude-science-mcp'
+        runtime = runtime / 'bin/python'
+        mailbox = manager.data.resolve() / 'science-mailbox'
+        mailbox.mkdir(exist_ok=True)
+        connector = manager.data.resolve() / 'science-connector'
+        connector.mkdir(exist_ok=True)
+        script = connector / 'science_mcp.py'
+        source = Path(__file__).resolve().read_bytes()
+        if not script.exists() or script.read_bytes() != source:
+            script.write_bytes(source)
+        config['science'] = {
+            'runtime_available': runtime.is_file(),
+            'command_line': f'"{runtime.as_posix()}" "{script.as_posix()}"',
+            'environment': f'CLAUDEX_SCIENCE_TOKEN={token}\nCLAUDEX_SCIENCE_MAILBOX={mailbox.as_posix()}',
+            'sandbox_config': "[sandbox]\nuser_read_paths = ['" + connector.as_posix() + "']\nuser_write_paths = ['" + mailbox.as_posix() + "']",
+        }
+        return config
 
 
 def authorize(manager, header):
     path = manager.data / 'science-mcp-token'
     token = path.read_text(encoding='utf-8').strip() if path.is_file() else ''
-    if not token or not hmac.compare_digest(header or '', 'Bearer ' + token):
+    if not token or not isinstance(header, str) or not header.isascii() or not hmac.compare_digest(header, 'Bearer ' + token):
         raise PermissionError('Science MCP 연결 설정을 확인하세요.')
 
 
@@ -81,7 +98,111 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
+def mailbox_call(directory, action, *, timeout=30, **values):
+    """Exchange scoped messages through a user-authorized directory, without networking."""
+    root = Path(directory)
+    token = os.environ.get('CLAUDEX_SCIENCE_TOKEN', '')
+    if not root.is_absolute() or not root.is_dir() or root.is_symlink() or not token:
+        raise ValueError('Science 전달 폴더와 연결 키를 확인하세요.')
+    key = secrets.token_hex(16)
+    request, response = root / (key + '.request'), root / (key + '.response')
+    payload = {'token': token, 'expires': time.time() + timeout,
+               'values': {'action': action, **values}}
+    try:
+        write_message(request, payload)
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if response.exists():
+                reply = read_message(response)
+                if reply.get('error'):
+                    raise ValueError(reply['error'])
+                return reply['result']
+            time.sleep(.1)
+        raise ValueError('Claudex 응답 시간이 초과됐습니다. 앱 실행과 전달 폴더 권한을 확인하세요. 같은 결과는 안전하게 재전송할 수 있습니다.')
+    except OSError:
+        raise ValueError('Science 전달 폴더에 접근할 수 없습니다. 허용한 경로와 앱 실행을 확인하세요.') from None
+    finally:
+        for path in (request, response):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def read_message(path):
+    if path.is_symlink():
+        raise ValueError('Linked mailbox files are not accepted.')
+    with path.open('rb') as stream:
+        body = stream.read(800001)
+    if len(body) > 800000:
+        raise ValueError('Mailbox message is too large.')
+    value = json.loads(body)
+    if not isinstance(value, dict):
+        raise ValueError('Mailbox message must be an object.')
+    return value
+
+
+def write_message(path, value):
+    body = json.dumps(value, ensure_ascii=False).encode('utf-8')
+    if len(body) > 800000:
+        raise ValueError('Mailbox message is too large.')
+    temporary = path.with_name(secrets.token_hex(16) + '.tmp')
+    try:
+        with temporary.open('xb') as stream:
+            stream.write(body)
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def mailbox_poll(manager):
+    root = manager.data / 'science-mailbox'
+    if not root.is_dir() or root.is_symlink():
+        return
+    # ponytail: one host worker serializes mailbox requests; use a queue only if volume warrants it.
+    for path in root.iterdir():
+        if not re.fullmatch(r'[a-f0-9]{32}\.(request|response|tmp)', path.name):
+            continue
+        try:
+            if time.time() - path.lstat().st_mtime > 120:
+                path.unlink(missing_ok=True)
+                continue
+            if path.suffix != '.request':
+                continue
+            response = path.with_suffix('.response')
+            if response.exists():
+                continue
+            try:
+                message = read_message(path)
+                authorize(manager, 'Bearer ' + str(message.get('token', '')))
+                expires = message.get('expires')
+                if not isinstance(expires, (int, float)) or not time.time() < expires <= time.time() + 60:
+                    raise ValueError('Mailbox request has expired.')
+                values = message.get('values')
+                if not isinstance(values, dict):
+                    raise ValueError('Invalid mailbox request.')
+                reply = {'result': dispatch(manager, values)}
+            except (ValueError, PermissionError, OSError):
+                reply = {'error': 'Claudex가 요청을 처리하지 못했습니다. 연결 키·공유 허용·작업 ID·기존 결과를 확인하세요.'}
+            write_message(response, reply)
+            path.unlink(missing_ok=True)
+        except (OSError, ValueError):
+            continue
+
+
+def mailbox_worker(manager):
+    while not manager.closing:
+        try:
+            mailbox_poll(manager)
+        except OSError:
+            pass  # The exchange directory may be temporarily unavailable.
+        time.sleep(.1)
+
+
 def call(action, **values):
+    directory = os.environ.get('CLAUDEX_SCIENCE_MAILBOX')
+    if directory:
+        return mailbox_call(directory, action, **values)
     origin = os.environ.get('CLAUDEX_URL', 'http://127.0.0.1:8769')
     if not re.fullmatch(r'http://127\.0\.0\.1:[0-9]{1,5}', origin):
         raise ValueError('CLAUDEX_URL must be a loopback HTTP origin with a port.')
@@ -101,9 +222,14 @@ def call(action, **values):
 
 
 def main():
-    from mcp.server.mcpserver import MCPServer
-    from mcp.server.mcpserver.exceptions import ToolError
-    server = MCPServer('claudex-handoff', instructions='Only handle explicitly shared requests. Never claim a stored result is independently approved.')
+    try:
+        from mcp.server.mcpserver import MCPServer
+        from mcp.server.mcpserver.exceptions import ToolError
+    except ModuleNotFoundError:
+        # Science ships MCP 1.x; the workbench uses 2.x. Both expose this tool API.
+        from mcp.server.fastmcp import FastMCP as MCPServer
+        from mcp.server.fastmcp.exceptions import ToolError
+    server = MCPServer('workbench-handoff', instructions='Only handle explicitly shared requests. Never claim a stored result is independently approved.')
 
     def request(action, **values):
         try:

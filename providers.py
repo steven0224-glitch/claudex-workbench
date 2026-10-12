@@ -2,6 +2,7 @@
 import asyncio
 from contextvars import ContextVar
 import dataclasses
+from datetime import datetime
 import importlib.util
 import json
 import os
@@ -12,31 +13,42 @@ import sys
 import time
 import uuid
 
-from processes import NO_WINDOW, exit_with_parent
+from processes import exit_with_parent
 
 SENSITIVE = {'authorization', 'api_key', 'access_token', 'refresh_token', 'password', 'secret', 'client_secret', 'bearer_token'}
 EVENT_CONTEXT = ContextVar('event_context', default={})
-EFFORTS = ('low', 'medium', 'high', 'xhigh', 'max')
+EFFORTS = ('low', 'medium', 'high')
+DELEGATE_MODELS = {'claude': {'claude-sonnet-5-5', 'claude-opus-5-5'}, 'codex': {'gpt-6.1-sol'}}
+DELEGATE_EFFORTS = {model: {'low', 'medium', 'high'} for models in DELEGATE_MODELS.values() for model in models}
 DELEGATE_SCHEMA = {'type': 'object', 'properties': {
-    'provider': {'type': 'string', 'enum': ['claude', 'codex']},
-    'task': {'type': 'string', 'minLength': 1, 'maxLength': 8000}},
+    'provider': {'type': 'string', 'enum': sorted(DELEGATE_MODELS)},
+    'task': {'type': 'string', 'minLength': 1, 'maxLength': 8000},
+    'model': {'type': 'string', 'enum': sorted(DELEGATE_EFFORTS)}, 'effort': {'type': 'string', 'enum': ['low', 'medium', 'high']},
+    'reason': {'type': 'string', 'minLength': 1, 'maxLength': 240, 'description': 'BASIC/STANDARD/HARD; task complexity; why this model and effort suffice; escalation trigger'}},
     'required': ['provider', 'task'], 'additionalProperties': False}
 
 
 def execution_settings(value=None):
-    """Only explicit, job-local overrides; never mutate CLI configuration."""
+    """Job-local tier defaults with optional explicit model overrides."""
     if value is None:
         value = {}
-    if not isinstance(value, dict) or set(value) - {'claude', 'codex', 'subagents'}:
+    if not isinstance(value, dict) or set(value) - {'tier', 'claude', 'codex', 'subagents'}:
         raise ValueError('잘못된 모델 실행 설정입니다.')
-    if type(value.get('subagents', False)) is not bool:
+    tier = value.get('tier', 'orchestrated')
+    if tier not in ('basic', 'standard', 'deep', 'orchestrated'):
+        raise ValueError('지원하지 않는 작업 티어입니다.')
+    if type(value.get('subagents', tier != 'basic')) is not bool:
         raise ValueError('서브에이전트 설정은 켜기 또는 끄기여야 합니다.')
-    result = {'subagents': value.get('subagents', False)}
-    for provider in ('claude', 'codex'):
+    defaults = {'basic': (('claude-sonnet-5-5', 'medium'), ('gpt-6.1-sol', 'low')),
+                'standard': (('claude-opus-5-5', 'medium'), ('gpt-6.1-sol', 'medium')),
+                'deep': (('fable', 'high'), ('gpt-6-astra', 'high')),
+                'orchestrated': (('fable', 'high'), ('gpt-6-astra', 'high'))}
+    result = {'tier': tier, 'subagents': value.get('subagents', tier != 'basic')}
+    for index, provider in enumerate(('claude', 'codex')):
         selected = value.get(provider, {})
         if not isinstance(selected, dict) or set(selected) - {'model', 'effort'}:
             raise ValueError('모델과 노력 수준만 지정할 수 있습니다.')
-        model, effort = selected.get('model', ''), selected.get('effort', '')
+        model, effort = selected.get('model', defaults[tier][index][0]), selected.get('effort', defaults[tier][index][1])
         if not isinstance(model, str) or (model and not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._:/\[\]-]{0,127}', model)):
             raise ValueError('모델 ID는 공백 없이 최대 128자로 입력하세요.')
         if not isinstance(effort, str) or effort not in ('', *EFFORTS):
@@ -45,30 +57,135 @@ def execution_settings(value=None):
     return result
 
 
+def approval_mode(value='scoped'):
+    if value not in ('manual', 'scoped'):
+        raise ValueError('승인 방식은 범위 내 자동 또는 매번 확인이어야 합니다.')
+    return value
+
+
+def installed_read_roots(project):
+    """Resolve only known installed skill/plugin trees and their direct skill links."""
+    home = Path.home()
+    roots = [home / '.claude/skills', home / '.codex/skills',
+             home / '.claude/plugins/cache', home / '.codex/plugins/cache',
+             home / '.agents/skills', Path(project) / '.agents/skills']
+    allowed = []
+    for root in roots:
+        if not root.is_dir():
+            continue
+        resolved = root.resolve()
+        if resolved != home and not home.is_relative_to(resolved):
+            allowed.append(resolved)
+        try:
+            for entry in root.iterdir():
+                if entry.is_symlink():
+                    target = entry.resolve()
+                    if (target != home and not home.is_relative_to(target) and
+                            ((target.is_dir() and (target / 'SKILL.md').is_file()) or
+                            (target.is_file() and target.suffix.lower() == '.md'))):
+                        allowed.append(target)
+        except OSError:
+            pass
+    return allowed
+
+
+def scoped_access(cfg, name, inputs):
+    """Resolve paths before allowing native file tools; no shell-text allowlist."""
+    if cfg.get('approval_mode') != 'scoped':
+        return False
+    project = Path(cfg['project']).resolve()
+    scratch = Path(cfg['scratch_dir']).resolve()
+    key = 'file_path' if name in ('Read', 'Write', 'Edit', 'MultiEdit') else 'path'
+    raw = inputs.get(key, str(project))
+    if not isinstance(raw, str):
+        return False
+    path = Path(raw)
+    path = (project / path).resolve() if not path.is_absolute() else path.resolve()
+    protected = [Path.home() / '.ssh', Path.home() / '.aws',
+                 Path.home() / '.codex/auth.json', Path.home() / '.claude/.credentials.json']
+    if any(path == secret or path.is_relative_to(secret) for secret in protected):
+        return False
+    if name == 'Glob':
+        pattern = inputs.get('pattern', '')
+        if not isinstance(pattern, str) or Path(pattern).is_absolute() or '..' in Path(pattern).parts:
+            return False
+    if name in ('Read', 'Glob', 'Grep'):
+        if path.is_relative_to(project) or path.is_relative_to(scratch):
+            return True
+        instructions = {Path.home() / '.claude/CLAUDE.md', Path.home() / '.codex/AGENTS.md',
+                        Path.home() / '.claude/AGENTS.md'}
+        if name == 'Read' and path in {p.resolve() for p in instructions if p.is_file()}:
+            return True
+        return any(path.is_relative_to(root) for root in installed_read_roots(project))
+    if name in ('Write', 'Edit', 'MultiEdit'):
+        return path.is_relative_to(scratch)
+    return False
+
+
+def scoped_settings(cfg):
+    """Use the native OS sandbox, never a blanket Bash permission override."""
+    project, scratch = str(Path(cfg['project']).resolve()), str(Path(cfg['scratch_dir']).resolve())
+    app_root = str(Path(__file__).resolve().parent)
+    protected = [app_root, str(Path.home() / '.ssh'), str(Path.home() / '.aws'),
+                 str(Path.home() / '.codex/auth.json'), str(Path.home() / '.claude/.credentials.json')]
+    return {
+        'permissions': {'deny': ['WebFetch', 'WebSearch'], 'ask': ['Bash(git push *)', 'Bash(git commit *)']},
+        'sandbox': {
+            'enabled': True, 'failIfUnavailable': True, 'autoAllowBashIfSandboxed': True,
+            'allowUnsandboxedCommands': False, 'excludedCommands': [],
+            'filesystem': {'disabled': False, 'allowWrite': [scratch],
+                           'denyWrite': [app_root] + ([project] if cfg.get('readonly') else []),
+                           'denyRead': protected},
+            'network': {'allowedDomains': [], 'deniedDomains': ['*'], 'allowUnixSockets': [],
+                        'allowAllUnixSockets': False, 'allowLocalBinding': False},
+        },
+    }
+
+
 class Delegator:
-    """Two fresh, read-only helper sessions per stage; no recursive delegation."""
+    """Fresh bounded provider sessions; no recursive delegation."""
     def __init__(self, cfg, bridge):
         self.cfg, self.bridge, self.calls = cfg, bridge, 0
+        self.slots = asyncio.Semaphore(2)
 
     async def run(self, args):
-        if not self.cfg.get('subagents') or self.cfg.get('subagent_id') or self.calls >= 2:
-            raise ValueError('서브에이전트가 꺼져 있거나 단계당 2회 한도에 도달했습니다.')
-        if (not isinstance(args, dict) or set(args) != {'provider', 'task'} or
+        orchestrated = self.cfg.get('execution', {}).get('tier') == 'orchestrated'
+        limit = 6 if orchestrated else 2
+        if not self.cfg.get('subagents') or self.cfg.get('subagent_id') or self.calls >= limit:
+            raise ValueError(f'서브에이전트가 꺼져 있거나 단계당 {limit}회 한도에 도달했습니다.')
+        if (not isinstance(args, dict) or set(args) - {'provider', 'task', 'model', 'effort', 'reason'} or
+                not {'provider', 'task'} <= set(args) or
                 args['provider'] not in ('claude', 'codex') or not isinstance(args['task'], str) or
                 not 1 <= len(args['task'].strip()) <= 8000):
             raise ValueError('서브에이전트 담당자와 1~8,000자의 작업을 지정하세요.')
+        legacy_request = set(args) == {'provider', 'task'}
+        if orchestrated and not legacy_request and not {'model', 'effort', 'reason'} <= set(args):
+            raise ValueError('오케스트레이터는 모델·노력·배정 이유를 함께 명시해야 합니다.')
+        provider = args['provider']
+        if 'model' in args and (not isinstance(args['model'], str) or args['model'] not in DELEGATE_MODELS[provider]):
+            raise ValueError('담당 제공자와 모델 ID가 맞지 않거나 지원하지 않습니다.')
+        selected_model = args.get('model', 'claude-opus-5-5' if provider == 'claude' else 'gpt-6.1-sol')
+        if 'effort' in args and (not isinstance(args['effort'], str) or args['effort'] not in DELEGATE_EFFORTS.get(selected_model, set())):
+            raise ValueError('선택한 모델에서 지원하지 않는 위임 노력 수준입니다.')
+        if 'reason' in args and (not isinstance(args['reason'], str) or not 1 <= len(args['reason'].strip()) <= 240):
+            raise ValueError('배정 이유는 1~240자로 적으세요.')
         self.calls += 1
-        provider, sid = args['provider'], uuid.uuid4().hex[:8]
+        sid = uuid.uuid4().hex[:8]
         child = {**self.cfg, **self.cfg.get('execution', {}).get(provider, {}),
             'provider': provider, 'session_id': None, 'subagents': False, 'subagent_id': sid,
-            'readonly': True, 'prompt': 'Original user request (scope and constraints only; do not execute the full task):\n'
-                + self.cfg.get('user_request', self.cfg['prompt']) + '\n\nYour read-only subtask:\n' + args['task'], 'max_turns': 20}
+            'orchestrator_skill': '',
+            'readonly': not orchestrated or self.cfg.get('readonly', False) or self.cfg.get('kind') != 'code',
+            'prompt': 'Original user request (scope and constraints only; do not execute the full task):\n'
+                + self.cfg.get('user_request', self.cfg['prompt']) + '\n\nYour bounded subtask:\n' + args['task'], 'max_turns': 20}
+        child.update(model=selected_model, effort=args.get('effort', 'medium'))
         token = EVENT_CONTEXT.set({'subagent_id': sid, 'provider': provider})
         try:
-            emit('subagent', state='started', text=args['task'])
+            emit('subagent', state='started', text=args['task'], model=child.get('model', ''),
+                 effort=child.get('effort', ''), reason=args.get('reason', 'Legacy request: routine default'), assigned_by=self.cfg['provider'])
             emit('execution', model=child.get('model', ''), effort=child.get('effort', ''), subagents=False)
-            work = claude if provider == 'claude' else codex
-            result = await asyncio.wait_for(work(child, self.bridge), 600)
+            async with self.slots:
+                work = claude if provider == 'claude' else codex
+                result = await asyncio.wait_for(work(child, self.bridge), 600)
             emit('subagent', state='completed', text=result)
             return result
         except BaseException as exc:
@@ -168,15 +285,15 @@ def cli_path(provider):
     configured = os.environ.get('CLAUDEX_' + provider.upper() + '_CLI')
     candidates = [configured] if configured else []
     if provider == 'claude':
-        candidates += [str(Path.home() / '.local/bin/claude.exe'), str(Path.home() / '.local/bin/claude'), shutil.which('claude')]
+        candidates += [str(Path.home() / '.local/bin/claude'), shutil.which('claude')]
         # macOS desktop app bundles its CLI per version; prefer the newest.
         bundles = Path.home() / 'Library/Application Support/Claude/claude-code'
         versions = sorted(bundles.glob('*/claude.app/Contents/MacOS/claude'), key=lambda p: _version_key(p.parents[3].name), reverse=True)
         candidates += [str(p) for p in versions]
     else:
-        candidates += [str(Path.home() / 'AppData/Roaming/npm/codex.cmd'), shutil.which('codex'),
+        candidates += [shutil.which('codex'),
             '/Applications/ChatGPT.app/Contents/Resources/codex', '/Applications/Codex.app/Contents/Resources/codex']
-    return next((str(Path(p).resolve()) for p in candidates if p and Path(p).is_file()), None)
+    return next((str(Path(p).resolve()) for p in candidates if p and Path(p).is_file() and os.access(p, os.X_OK)), None)
 
 
 class Bridge:
@@ -206,6 +323,11 @@ class Bridge:
 
 def rules(cfg):
     research = cfg['kind'] != 'code'
+    orchestrated = cfg.get('execution', {}).get('tier') == 'orchestrated' and not cfg.get('subagent_id')
+    skill = cfg.get('orchestrator_skill', '') if orchestrated else ''
+    if orchestrated and not skill:
+        raise RuntimeError('오케스트레이터 스킬을 읽지 못했습니다. 스킬 파일을 확인하세요.')
+    limit = 6 if orchestrated else 2
     return (
         'You are working inside Claudex Workbench for its user. Respond in Korean unless requested otherwise. '
         'Read applicable project rules and relevant local files. Give short observable progress updates; do not reveal hidden reasoning. '
@@ -214,9 +336,14 @@ def rules(cfg):
         'Do not commit, push, publish, deploy, buy, or message anyone unless the original task explicitly authorizes that specific action. '
         'Preserve existing user edits. Do not reset, clean or stash. Never claim checks passed without observed command output. '
         'Artifact names beginning with _claudex- are reserved for the host; do not write them. '
-        + ('You may use the workbench delegate tool for independent read-only subtasks with Claude or Codex. '
-           'At most two calls per stage, ten minutes each. Provide the complete bounded task and necessary file paths; '
+        + ('You may delegate only to Claude Opus 5.5 or Sonnet 5.5 (provider=claude), or GPT-6.1 Sol (provider=codex, model=gpt-6.1-sol). This applies equally to Astra and Fable leads. Never delegate to older Sol versions, Astra, Fable or another model. '
+           f'At most {limit} calls per stage, two running concurrently, ten minutes each. Provide the complete bounded task and necessary file paths; '
            'helpers do not inherit conversation history. They are helpers, not the independent final reviewer. '
+           'For orchestrated jobs, choose provider, supported model, effort and concise task rationale for each assignment; '
+           'use lower tiers for routine work and raise effort only for evidence of hard reasoning. '
+           'When useful during the work phase, delegate a substantive, independent work package to an allowed Claude or Codex helper, '
+           'then use its findings in your own implementation or report. Choose a nonduplicative package tied to the user request; '
+           'report the delegated contribution and any limitations. Research and review delegates remain read-only. '
            if cfg.get('subagents') else 'Do not delegate or launch other agent/model processes. ')
         + ('Use supplied local material only. Do not search for new literature or silently fetch external sources. '
            'If material is missing, ask which claim needs evidence, why current material is insufficient, and what source is required. '
@@ -224,23 +351,117 @@ def rules(cfg):
            'Preserve research history. Return a complete report; the application saves it as a Markdown artifact. '
            if research else '')
         + ('This phase is planning/read-only: do not modify project files. ' if cfg.get('readonly') else '')
+        + ('This is reviewer coordination: inspect evidence, delegate bounded read-only checks, and return observations with source paths. '
+           'Do not give APPROVED, REVISE or BLOCKED; the separate final reviewer alone issues the verdict. Do not edit or run tests. '
+           if cfg.get('review_coordination') else '')
+        + (f"Pre-approved local analysis: read supplied project files, run sandboxed commands, and write analysis outputs to {cfg['scratch_dir']}. Use this directory instead of other temporary paths. The host saves your final report. Do not ask the user to approve routine in-scope analysis. " if cfg.get('approval_mode') == 'scoped' else '')
         + f"Selected project: {cfg['project']}. Artifact directory, if writing artifacts is explicitly permitted: {cfg['artifact_dir']}. "
+        + (f"\n\nLocal orchestrator skill text:\n{skill}\n\nWorkbench binding: Agent/Task, collaboration.spawn_agent, "
+           "and separate codex exec do not exist here and must not be launched. Use only workbench_delegate with explicit "
+           "provider, model, effort and reason. Claude uses mcp__workbench__delegate; Codex uses workbench_delegate. "
+           "Task routing policy (takes precedence over generic skill examples): "
+           "BASIC: Sonnet 5.5 (claude-sonnet-5-5), low/medium effort, only for bounded extraction, "
+           "literal translation, transcription, known-formula arithmetic, formatting or exact value/page matching. "
+           "Specify exact inputs and a checkable output; do not include scientific interpretation in a BASIC assignment. "
+           "STANDARD: Opus 5.5 (claude-opus-5-5, provider=claude) and GPT-6.1 Sol (gpt-6.1-sol, provider=codex) are equal-tier workers by user routing policy. Choose either with medium effort; use high for linked premises. "
+           "Use Opus or GPT-6.1 Sol for reaction/selectivity interpretation, applicability of literature conditions to PEI, "
+           "equilibrium-constant definitions, denominator/species/assumption audits and synthesis across papers. "
+           "Use Opus or GPT-6.1 Sol for ordinary implementation and scripts, Sonnet only for mechanical bounded checks. "
+           "HARD: the current Fable/Astra lead handles the judgment directly, optionally supported by Opus or GPT-6.1 Sol at high effort, for conflicting evidence, non-identifiable distributions, "
+           "competing mechanisms, coupled equilibrium models, consequential unresolved assumptions or adjudicating disagreements. "
+           "The lead may resolve HARD issues directly; do not delegate merely to duplicate its own work. "
+           "Split extraction from interpretation when useful. Raising Sonnet effort to high does not replace routing interpretation to Opus or GPT-6.1 Sol. "
+           "A helper must flag interpretation or ambiguity beyond its assignment; the lead then routes only that issue upward. "
+           "For every delegation, reason must state BASIC/STANDARD/HARD, the concrete task complexity, why the selected model "
+           "and effort suffice, and an escalation trigger. Independence alone is not a model-selection rationale. "
+           "A timeout or turn limit first calls for narrower scope; conflicting conclusions call for stronger adjudication. "
+           "Balance work between the lead and allowed Claude/Codex helpers by capability; no forced equal call counts "
+           "and never spawn older Sol versions or other disallowed models. "
+           "Delegated Opus/Sonnet/GPT-6.1 Sol use low, medium or high effort. "
+           "The host starts fresh bounded provider sessions. The original job's "
+           "permissions, read-only phases, and final independent verdict boundary override the skill examples. "
+           "A delegation result is evidence to integrate, not completion of the whole task. " if orchestrated else '')
     )
 
 
+def runtime_items(value):
+    if not isinstance(value, (list, dict)):
+        return {'status': 'unknown', 'count': None, 'names': []}
+    items = list(value.items()) if isinstance(value, dict) else [(None, item) for item in value]
+    names = []
+    for key, item in items:
+        name = key if isinstance(key, str) else item if isinstance(item, str) else (
+            item.get('name') or item.get('id') or item.get('server')) if isinstance(item, dict) else None
+        if isinstance(name, str) and name and len(name) <= 128:
+            names.append(name)
+    return {'status': 'observed', 'count': len(items), 'names': names[:100]}
+
+
+def runtime_mcp(value):
+    if isinstance(value, dict) and isinstance(value.get('data'), list):
+        value = value['data']
+    result = runtime_items(value)
+    if result['status'] != 'observed':
+        return {'status': 'unknown', 'connected': None, 'total': None, 'names': []}
+    items = value.values() if isinstance(value, dict) else value
+    statuses = [item.get('runtimeStatus', item.get('status')) for item in items if isinstance(item, dict)]
+    connected = (sum(isinstance(status, str) and status.lower() in ('connected', 'ready', 'running') for status in statuses)
+                 if any(isinstance(status, str) for status in statuses) else None)
+    return {'status': 'observed', 'connected': connected, 'total': result['count'], 'names': result['names']}
+
+
+def runtime_hooks(value):
+    if isinstance(value, dict) and isinstance(value.get('data'), list):
+        value = value['data']
+    if not isinstance(value, (list, dict)):
+        return {'status': 'unknown', 'configured_count': None, 'enabled_count': None, 'trusted_count': None}
+    if isinstance(value, dict):
+        groups = value.values()
+    else:
+        groups = value
+    items = []
+    for group in groups:
+        if isinstance(group, dict) and 'hooks' in group:
+            group = group['hooks']
+        if isinstance(group, dict):
+            if any(key in group for key in ('enabled', 'trusted', 'command', 'name', 'id')):
+                items.append(group)
+            else:
+                for entries in group.values():
+                    items.extend(entries if isinstance(entries, list) else [entries])
+        elif isinstance(group, list):
+            items.extend(group)
+        else:
+            items.append(group)
+    enabled = [item.get('enabled') for item in items if isinstance(item, dict)]
+    trusted = [item.get('trusted') for item in items if isinstance(item, dict)]
+    return {'status': 'observed', 'configured_count': len(items),
+            'enabled_count': sum(state is True for state in enabled) if any(isinstance(state, bool) for state in enabled) else None,
+            'trusted_count': sum(state is True for state in trusted) if any(isinstance(state, bool) for state in trusted) else None}
+
+
+def claude_runtime_environment(data):
+    return {'provider': 'claude', 'source': 'claude-init',
+            'skills': runtime_items(data.get('skills')), 'plugins': runtime_items(data.get('plugins')),
+            'commands': runtime_items(data.get('slash_commands')), 'tools': runtime_items(data.get('tools')),
+            'mcp': runtime_mcp(data.get('mcp_servers')), 'hooks': runtime_hooks(data.get('hooks'))}
+
+
 async def claude(cfg, bridge):
+    cfg = {**cfg, 'effort': cfg.get('effort') if cfg.get('effort') in EFFORTS else 'high'}
     from claude_agent_sdk import (ClaudeSDKClient, ClaudeAgentOptions, create_sdk_mcp_server, tool,
         HookMatcher, PermissionResultAllow, PermissionResultDeny, AssistantMessage, UserMessage,
         SystemMessage, ResultMessage, TextBlock, ToolUseBlock, ToolResultBlock, RateLimitEvent)
 
     executable = cli_path('claude')
-    if not executable or Path(executable).suffix.lower() in ('.cmd', '.bat'):
-        raise RuntimeError('A native Claude CLI is required. Set CLAUDEX_CLAUDE_CLI to the claude executable.')
+    if not executable:
+        raise RuntimeError('A macOS Claude CLI is required. Set CLAUDEX_CLAUDE_CLI to the claude executable.')
     research = cfg['kind'] != 'code'
     readonly = cfg.get('readonly', False)
     delegator = Delegator(cfg, bridge)
+    scoped = cfg.get('approval_mode') == 'scoped'
 
-    @tool('delegate', 'Delegate a read-only analysis to a fresh Claude or Codex session; at most two per stage.', DELEGATE_SCHEMA)
+    @tool('delegate', 'Delegate a bounded subtask to a fresh Claude or Codex session; specify model, effort and reason in orchestrated mode.', DELEGATE_SCHEMA)
     async def delegate(args):
         try:
             text = await delegator.run(args)
@@ -264,19 +485,33 @@ async def claude(cfg, bridge):
             return deny('Agents must not operate the workbench control endpoint.')
         if research and name in ('WebSearch', 'WebFetch'):
             return deny('Supplied-material policy. Ask the user for the missing literature instead.')
+        if scoped_access(cfg, name, inputs):
+            return {'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'permissionDecision': 'allow'}}
+        if scoped and name == 'Bash':
+            if inputs.get('dangerouslyDisableSandbox'):
+                return deny('This job requires sandboxed analysis. Unsandboxed execution is not pre-approved.')
+            return {}  # Native sandbox auto-allow; native denials and ask rules still apply.
         if readonly and name in ('Write', 'Edit', 'MultiEdit', 'NotebookEdit'):
             return deny('This phase is read-only. Return the report for the host to save.')
         if name in ('Agent', 'Task', 'Workflow'):
             return deny('Use the bounded workbench delegate tool when enabled.')
         if name == 'mcp__workbench__ask_user' or (name == 'mcp__workbench__delegate' and cfg.get('subagents')):
             return {}
-        if (readonly or research) and (name in ('Bash', 'PowerShell', 'Agent', 'Task') or name.startswith('mcp__')):
+        if (readonly or research) and (name in ('Bash', 'Agent', 'Task') or name.startswith('mcp__')):
             answer = await bridge.ask('approval', f'{name} 실행 허용', details=inputs,
                 explanation='프로젝트 원본과 자료 범위를 유지하는 작업인지 확인해주세요. 새 문헌 수집은 별도 요청 대상입니다.')
             return {'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'permissionDecision': 'allow'}} if answer.get('approved') is True else deny('User did not approve this tool call.')
         return {}
 
     async def permission(name, inputs, context):
+        if scoped_access(cfg, name, inputs):
+            return PermissionResultAllow(updated_input=inputs)
+        if scoped and name == 'Bash':
+            if inputs.get('dangerouslyDisableSandbox'):
+                return PermissionResultDeny(message='Sandbox required. Retry within the analysis directory.')
+            return PermissionResultAllow(updated_input=inputs)  # Native fail-closed OS sandbox still enforces access.
+        if scoped and name in ('Read', 'Glob', 'Grep'):
+            return PermissionResultDeny(message='Read supplied files within the project, or regenerate the temporary output in '+cfg['scratch_dir']+'. Do not ask the user for routine file approval.')
         if name == 'AskUserQuestion':
             if any(q.get('isSecret') for q in inputs.get('questions', [])):
                 return PermissionResultDeny(message='Use the existing CLI or service login; do not enter credentials into the workbench.')
@@ -292,10 +527,12 @@ async def claude(cfg, bridge):
     options = ClaudeAgentOptions(
         model=cfg.get('model') or None, effort=cfg.get('effort') or None,
         cli_path=executable, cwd=cfg['project'], setting_sources=['user', 'project', 'local'],
+        settings=json.dumps(scoped_settings(cfg)) if scoped else None,
+        env={'TMPDIR': cfg['scratch_dir']} if scoped else {},
         system_prompt={'type': 'preset', 'preset': 'claude_code', 'append': rules(cfg)},
         permission_mode='default', resume=cfg.get('session_id'),
         mcp_servers={'workbench': create_sdk_mcp_server('workbench', tools=[ask_user, delegate] if cfg.get('subagents') else [ask_user])},
-        allowed_tools=['mcp__workbench__ask_user'] + (['mcp__workbench__delegate'] if cfg.get('subagents') else []), can_use_tool=permission,
+        allowed_tools=['Skill', 'mcp__workbench__ask_user'] + (['mcp__workbench__delegate'] if cfg.get('subagents') else []), can_use_tool=permission,
         disallowed_tools=['Agent', 'Task', 'Workflow'],
         hooks={'PreToolUse': [HookMatcher(hooks=[gate], timeout=86400)]},
         include_hook_events=True, max_turns=cfg.get('max_turns', 80),
@@ -307,7 +544,10 @@ async def claude(cfg, bridge):
         async for message in client.receive_response():
             if isinstance(message, SystemMessage) and message.subtype == 'init':
                 emit('session', session_id=message.data.get('session_id'), model=message.data.get('model'),
-                    tools=message.data.get('tools', []), mcp_servers=message.data.get('mcp_servers', []))
+                    tools=runtime_items(message.data.get('tools'))['names'])
+                emit('runtime_environment', **claude_runtime_environment(message.data))
+            elif isinstance(message, SystemMessage) and message.subtype in ('hook_started', 'hook_response'):
+                emit('hook', name=getattr(message, 'hook_event_name', None), status=message.subtype)
             elif isinstance(message, AssistantMessage):
                 for block in message.content:
                     if isinstance(block, TextBlock):
@@ -340,11 +580,12 @@ async def claude(cfg, bridge):
 
 
 async def codex(cfg, bridge):
+    cfg = {**cfg, 'effort': cfg.get('effort') if cfg.get('effort') in EFFORTS else 'high'}
     delegator = Delegator(cfg, bridge)
     runner, _ = installed_runner(cfg.get('runner'))
     argv = runner.cli_prefix('codex', cli_path('codex')) + ['app-server', '--stdio']
     proc = await asyncio.create_subprocess_exec(*argv, cwd=cfg['project'], stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, creationflags=NO_WINDOW,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         limit=8 * 1024 * 1024)  # Full config responses can exceed asyncio's default 64 KiB line limit.
     pending, serial = {}, 0
     completed = asyncio.get_running_loop().create_future()
@@ -372,6 +613,48 @@ async def codex(cfg, bridge):
             return await asyncio.wait_for(future, 180)
         finally:
             pending.pop(number, None)
+
+    async def probe_environment():
+        async def one(method, field, category):
+            try:
+                response = await asyncio.wait_for(call(method, {'cwds': [cfg['project']]} if method == 'skills/list' else {}), 4)
+                if not isinstance(response, dict):
+                    response = {}
+                raw = response.get(field)
+                if raw is None and category in ('hooks', 'mcp'):
+                    raw = response.get('data')
+                if category == 'skills' and raw is None and isinstance(response.get('data'), list):
+                    raw = [skill for group in response['data'] if isinstance(group, dict)
+                           for skill in group.get('skills', [])]
+                if category == 'mcp':
+                    summary = runtime_mcp(raw)
+                elif category == 'hooks':
+                    summary = runtime_hooks(raw)
+                else:
+                    summary = runtime_items(raw)
+            except (Exception, asyncio.CancelledError) as exc:
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
+                summary = ({'status': 'unavailable', 'connected': None, 'total': None, 'names': []} if category == 'mcp'
+                           else {'status': 'unavailable', 'configured_count': None, 'enabled_count': None, 'trusted_count': None} if category == 'hooks'
+                           else {'status': 'unavailable', 'count': None, 'names': []})
+            emit('runtime_environment', provider='codex', source='codex-runtime', **{category: summary})
+        await asyncio.gather(one('skills/list', 'skills', 'skills'),
+                             one('hooks/list', 'hooks', 'hooks'),
+                             one('mcpServerStatus/list', 'servers', 'mcp'))
+        try:
+            response = await asyncio.wait_for(call('config/read', {'includeLayers': False, 'cwd': cfg['project']}), 4)
+            config = response.get('config', {}) if isinstance(response, dict) else {}
+            plugins = config.get('plugins') if isinstance(config, dict) else None
+            summary = runtime_items(plugins)
+            if summary['status'] == 'observed':
+                summary['status'] = 'configured'
+            emit('runtime_environment', provider='codex', source='codex-config', plugins=summary)
+        except (Exception, asyncio.CancelledError) as exc:
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            emit('runtime_environment', provider='codex', source='codex-config',
+                 plugins={'status': 'unavailable', 'count': None, 'names': []})
 
     async def handle_request(msg):
         try:
@@ -457,9 +740,9 @@ async def codex(cfg, bridge):
                 elif method == 'account/rateLimits/updated':
                     note_limits(params.get('rateLimits'))
                 elif method and method.startswith('hook/'):
-                    emit('hook', event=params)
+                    emit('hook', name=method, status=params.get('status'))
                 elif method == 'mcpServer/startupStatus/updated':
-                    emit('environment', event=params)
+                    emit('environment', name=params.get('name'), status=params.get('status'))
                 elif method == 'error':
                     emit('diagnostic', text=str(params))
                 elif method == 'turn/completed' and not completed.done():
@@ -478,13 +761,21 @@ async def codex(cfg, bridge):
             emit('diagnostic', text=line.decode('utf-8', errors='replace'))
 
     reader, errors = asyncio.create_task(read_stdout()), asyncio.create_task(read_stderr())
+    environment_probe = None
     try:
         await call('initialize', {'clientInfo': {'name': 'claudex_workbench', 'version': '0.1.0'}, 'capabilities': {'experimentalApi': True}})
         await send({'method': 'initialized', 'params': {}})
         try:
-            note_limits((await asyncio.wait_for(call('account/rateLimits/read', {}), 15) or {}).get('rateLimits'))
+            quota = await asyncio.wait_for(call('account/rateLimits/read', {}), 15) or {}
+            snapshot = (quota.get('rateLimitsByLimitId') or {}).get('codex') or quota.get('rateLimits')
+            note_limits(snapshot)
+            if cfg.get('quota_only'):
+                return json.dumps(codex_rate_limit(snapshot))
         except Exception as exc:  # Quota display is advisory; API-key logins or older CLIs may not report it.
+            if cfg.get('quota_only'):
+                raise
             emit('diagnostic', text=f'Codex 한도 조회를 건너뜁니다: {exc}')
+        environment_probe = asyncio.create_task(probe_environment())
         overrides = {'features.multi_agent': False, 'features.multi_agent_v2': False}
         if cfg.get('effort'):
             overrides['model_reasoning_effort'] = cfg['effort']
@@ -499,7 +790,7 @@ async def codex(cfg, bridge):
                             overrides[f'{group}.{name}.tools.{tool_name}.approval_mode'] = 'prompt'
             overrides['apps._default.default_tools_approval_mode'] = 'prompt'
         params = {'cwd': cfg['project'], 'sandbox': 'read-only' if cfg.get('readonly') else 'workspace-write',
-            'approvalPolicy': 'on-request', 'approvalsReviewer': 'user', 'config': overrides,
+            'approvalPolicy': 'on-request', 'approvalsReviewer': 'auto_review' if cfg.get('approval_mode') == 'scoped' else 'user', 'config': overrides,
             'developerInstructions': rules(cfg)}
         if cfg.get('model'):
             params['model'] = cfg['model']
@@ -513,11 +804,11 @@ async def codex(cfg, bridge):
             # Register at thread creation, including planning; the host gates calls per phase.
             if cfg.get('execution', {}).get('subagents') and not cfg.get('subagent_id'):
                 params['dynamicTools'].append({'type': 'function', 'name': 'workbench_delegate',
-                    'description': 'Delegate a read-only subtask to Claude or Codex, at most two per stage.', 'inputSchema': DELEGATE_SCHEMA})
+                    'description': 'Delegate a bounded subtask to Claude or Codex; specify model, effort and reason in orchestrated mode.', 'inputSchema': DELEGATE_SCHEMA})
             started = await call('thread/start', params)
         thread_id = started['thread']['id']
         emit('session', session_id=thread_id, model=started.get('model'), effort=started.get('reasoningEffort'), sandbox=started.get('sandbox'))
-        turn_params = {'threadId': thread_id, 'input': [{'type': 'text', 'text': rules(cfg) + '\n\n' + cfg['prompt']}], 'approvalPolicy': 'on-request', 'approvalsReviewer': 'user'}
+        turn_params = {'threadId': thread_id, 'input': [{'type': 'text', 'text': rules(cfg) + '\n\n' + cfg['prompt']}], 'approvalPolicy': 'on-request', 'approvalsReviewer': 'auto_review' if cfg.get('approval_mode') == 'scoped' else 'user'}
         for key in ('model', 'effort'):
             if cfg.get(key):
                 turn_params[key] = cfg[key]
@@ -531,8 +822,13 @@ async def codex(cfg, bridge):
             raise RuntimeError(detail)
         return final_answer(finals)
     finally:
+        if environment_probe:
+            environment_probe.cancel()
+            await asyncio.gather(environment_probe, return_exceptions=True)
         for task in handlers:
             task.cancel()
+        if not completed.done():
+            completed.cancel()
         reader.cancel()
         errors.cancel()
         if proc.returncode is None:
@@ -549,15 +845,13 @@ async def review_preflight(cfg, runner):
     argv = [sys.executable, '-X', 'utf8', str(Path(__file__).with_name('preflight.py')), str(manifest)]
     context = 'worker OS identity (Claude tool-level permissions remain untested)'
     if cfg['provider'] == 'codex':
-        home = Path(os.environ.get('CODEX_HOME') or Path.home() / '.codex')
-        profile = ['-p', 'claudex-review'] if (home / 'claudex-review.config.toml').is_file() else []
-        argv = runner.cli_prefix('codex', cli_path('codex')) + profile + ['sandbox', '-c', 'sandbox_mode="read-only"', '-c', 'approval_policy="never"', '--'] + argv
-        context = 'Codex read-only sandbox, project cwd' + (', review profile' if profile else '')
+        argv = runner.cli_prefix('codex', cli_path('codex')) + ['sandbox', '-c', 'sandbox_mode="read-only"', '-c', 'approval_policy="never"', '--'] + argv
+        context = 'Codex read-only sandbox, project cwd'
     emit('diagnostic', text=f'검토 전 필수 파일 {len(paths)}개 접근 확인: {context}')
     proc = None
     try:
         proc = await asyncio.create_subprocess_exec(*argv, cwd=cfg['project'], stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, creationflags=NO_WINDOW)
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
         out, err = await asyncio.wait_for(proc.communicate(), 120)
         if proc.returncode:
             raise RuntimeError((err or out).decode('utf-8', errors='replace')[-4000:])
@@ -593,16 +887,106 @@ async def review_preflight(cfg, runner):
     return None
 
 
-async def review(cfg):
+def codex_review_observations(directory, home=None):
+    """Model evidence from the actual CLI thread's turn context, not config defaults."""
+    home = Path(home or os.environ.get('CODEX_HOME') or Path.home() / '.codex')
+    observations = []
+    for output in sorted(Path(directory).glob('claudex-*/stdout.txt')):
+        try:
+            with output.open(encoding='utf-8') as stream:
+                thread = next((json.loads(line).get('thread_id') for line in stream
+                               if '"thread.started"' in line), None)
+            if not isinstance(thread, str) or not re.fullmatch(r'[a-f0-9-]{36}', thread):
+                continue
+            for rollout in home.glob('sessions/*/*/*/*-' + thread + '.jsonl'):
+                with rollout.open(encoding='utf-8') as stream:
+                    for line in stream:
+                        if '"turn_context"' not in line:
+                            continue
+                        event = json.loads(line)
+                        payload = event.get('payload', {})
+                        model = payload.get('model')
+                        if event.get('type') == 'turn_context' and isinstance(model, str) and model:
+                            observation = {'session_id': thread, 'model': model, 'effort': payload.get('effort'),
+                                           'model_source': 'codex turn_context'}
+                            if isinstance(event.get('timestamp'), str):
+                                observation['observed_at'] = datetime.fromisoformat(event['timestamp'].replace('Z', '+00:00')).timestamp()
+                            if observation not in observations:
+                                observations.append(observation)
+        except (OSError, ValueError):
+            continue  # A partially flushed event is retried by the observer.
+    return observations
+
+
+async def observe_review_model(cfg):
+    seen = set()
+    while True:
+        for observation in codex_review_observations(cfg['review_dir']):
+            key = (observation['session_id'], observation['model'])
+            if key not in seen:
+                emit('session', **observation)
+                seen.add(key)
+        await asyncio.sleep(2)
+
+
+async def reviewer_coordination(cfg, bridge):
+    """Separate read-only reviewer analysis; the existing runner still owns the verdict."""
+    scratch = Path(cfg['scratch_dir']) / ('review-coordination-' + uuid.uuid4().hex[:8])
+    scratch.mkdir(mode=0o700, parents=True, exist_ok=True)
+    project = Path(cfg['project']).resolve()
+    copied, skipped, total = {}, [], 0
+    for index, raw in enumerate(dict.fromkeys([cfg['packet'], *cfg.get('preflight_files', [])])):
+        path = Path(raw).resolve()
+        if path.is_relative_to(project):
+            continue
+        try:
+            size = path.stat().st_size
+            if not path.is_file() or path.is_symlink() or size > 2_000_000 or total + size > 8_000_000:
+                skipped.append(raw)
+                continue
+            destination = scratch / f'{index:03d}-{path.name}'
+            shutil.copyfile(path, destination)
+            destination.chmod(0o600)
+            copied[raw] = str(destination)
+            total += size
+        except OSError:
+            skipped.append(raw)
+    if cfg['packet'] not in copied:
+        raise RuntimeError('검토 자료를 분석용 임시 폴더에 복사하지 못했습니다: ' + cfg['packet'])
+    mapping = scratch / 'evidence-map.json'
+    mapping.write_text(json.dumps({'copies': copied, 'unavailable_to_coordinator': skipped}, ensure_ascii=False, indent=2), encoding='utf-8')
+    mapping.chmod(0o600)
+    prompt = ('Read the copied review packet at ' + copied[cfg['packet']] + ' and evidence map at ' + str(mapping)
+              + '. The packet instruction not to delegate governs the later final verdict runner; '
+              'this separate coordinator is authorized to delegate bounded evidence checks. '
+              'Inspect supplied project files directly. Use read-only extraction commands for supplied documents when needed. '
+              'Delegate bounded independent checks when useful. '
+              'Return concise observations with file paths and limitations. Do not issue a final verdict, edit files or run tests.')
+    coordinator = {**cfg, 'mode': 'work', 'readonly': True, 'review_coordination': True,
+                   'session_id': None, 'prompt': prompt, 'max_turns': 20}
+    emit('message', text='독립 검사자 사전 분석: 자료와 위임 결과를 확인합니다.')
+    work = claude if cfg['provider'] == 'claude' else codex
+    notes = await work(coordinator, bridge)
+    packet = Path(cfg['review_dir']) / 'packet-with-coordination.md'
+    original = Path(cfg['packet']).read_text(encoding='utf-8')
+    packet.write_text(original + '\n\n## Reviewer coordination observations (verify independently; no verdict)\n'
+                      + notes[:16000] + '\n', encoding='utf-8')
+    return packet
+
+
+async def review(cfg, bridge=None):
+    cfg = {**cfg, 'effort': cfg.get('effort') if cfg.get('effort') in EFFORTS else 'high'}
     runner, path = installed_runner(cfg.get('runner'))
     if not cli_path(cfg['provider']):
         raise RuntimeError('검사자 CLI를 찾지 못했습니다: ' + cfg['provider'])
     failure = await review_preflight(cfg, runner)
     if failure:
         return json.dumps({'preflight_failed': failure}, ensure_ascii=False)
+    packet = await reviewer_coordination(cfg, bridge) if cfg.get('subagents') and cfg.get('execution', {}).get('tier') == 'orchestrated' else cfg['packet']
     mode = cfg.get('review_mode', 'review')
-    argv = [sys.executable, str(path), mode, '--host', cfg['lead'], '--repo', cfg['project'],
-        '--plan', cfg['packet'], '--cli', cli_path(cfg['provider']), '--artifacts', cfg['review_dir']]
+    runner_command = [sys.executable, str(Path(__file__).with_name('review_environment.py')), str(path)] if callable(getattr(runner, 'command', None)) else [sys.executable, str(path)]
+    argv = runner_command + [mode, '--host', cfg['lead'], '--repo', cfg['project'],
+        '--plan', str(packet), '--cli', cli_path(cfg['provider']), '--artifacts', cfg['review_dir']]
     for key in ('model', 'effort'):
         if cfg.get(key):
             argv += ['--' + key, cfg[key]]
@@ -613,8 +997,14 @@ async def review(cfg):
     argv += ['--timeout', '1700']
     emit('diagnostic', text='독립 검사자를 시작합니다. 검사 중에는 결과가 도착할 때까지 별도 활동 출력이 없을 수 있습니다.')
     proc = await asyncio.create_subprocess_exec(*argv, stdin=asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, creationflags=NO_WINDOW)
-    out, err = await asyncio.wait_for(proc.communicate(), 1770)
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    observer = asyncio.create_task(observe_review_model(cfg)) if cfg['provider'] == 'codex' else None
+    try:
+        out, err = await asyncio.wait_for(proc.communicate(), 1770)
+    finally:
+        if observer:
+            observer.cancel()
+            await asyncio.gather(observer, return_exceptions=True)
     results = list(Path(cfg['review_dir']).glob('claudex-*/result.json'))
     if proc.returncode or len(results) != 1:
         raise RuntimeError(redact((err or out).decode('utf-8', errors='replace')) or 'Review worker failed.')
@@ -622,7 +1012,10 @@ async def review(cfg):
     if result.get('status') != 'completed':
         raise RuntimeError(str(result.get('error') or 'Review did not complete.'))
     verdict = runner.validate_review(result['response'])
-    emit('review', review=verdict, observed_models=result.get('observed_models', []), usage=result.get('usage'))
+    observed = result.get('observed_models', [])
+    if cfg['provider'] == 'codex':
+        observed = list(dict.fromkeys([*observed, *(o['model'] for o in codex_review_observations(cfg['review_dir']))]))
+    emit('review', review=verdict, observed_models=observed, usage=result.get('usage'))
     return json.dumps(verdict, ensure_ascii=False)
 
 
@@ -634,7 +1027,7 @@ async def main(cfg):
     listener = asyncio.create_task(bridge.listen())
     try:
         if cfg['mode'] == 'review':
-            result = await review(cfg)
+            result = await review(cfg, bridge)
         else:
             result = await (claude(cfg, bridge) if cfg['provider'] == 'claude' else codex(cfg, bridge))
         emit('result', text=result)
