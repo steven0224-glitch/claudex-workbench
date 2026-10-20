@@ -1,3 +1,4 @@
+#if CLAUDEX_CHECKS
 import SwiftUI
 import AppKit
 
@@ -786,3 +787,4 @@ func nativeAXFrame(_ node:NSObject)->CGRect? {
 func nativeWheel(_ scroll:NSScrollView,delta:Int32) {
     if let cg=CGEvent(scrollWheelEvent2Source:nil,units:.pixel,wheelCount:1,wheel1:delta,wheel2:0,wheel3:0),let event=NSEvent(cgEvent:cg) {scroll.scrollWheel(with:event)}
 }
+#endif

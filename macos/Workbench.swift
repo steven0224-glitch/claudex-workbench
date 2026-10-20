@@ -67,9 +67,11 @@ final class Workbench: NSObject, NSWindowDelegate, NSApplicationDelegate, UNUser
         openWorkspace()
         timer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in Task { @MainActor in self?.refresh() } }
         refresh()
+#if CLAUDEX_CHECKS
         if CommandLine.arguments.contains("--window-check") {
             Task {await runWindowCheck()}
         }
+#endif
     }
     func applicationDockMenu(_ sender:NSApplication) -> NSMenu? {
         let menu = NSMenu(); menu.autoenablesItems = false
@@ -375,6 +377,7 @@ final class Workbench: NSObject, NSWindowDelegate, NSApplicationDelegate, UNUser
         view.cacheDisplay(in:view.bounds,to:rep)
         if let data=rep.representation(using:.png,properties:[:]) {try? data.write(to:root.appendingPathComponent(".local/"+name))}
     }
+#if CLAUDEX_CHECKS
     func runWindowCheck() async {
         do {
             guard fixtureURL != nil,ProcessInfo.processInfo.environment["CLAUDEX_NATIVE_FIXTURE"]=="1" else {throw NSError(domain:"NativeCheck",code:1,userInfo:[NSLocalizedDescriptionKey:"Window check requires an isolated fixture"])}
@@ -428,6 +431,7 @@ final class Workbench: NSObject, NSWindowDelegate, NSApplicationDelegate, UNUser
             exit(1)
         }
     }
+#endif
     func alert(_ message: String) { DispatchQueue.main.async { let alert = NSAlert(); alert.messageText = "Claudex Workbench"; alert.informativeText = message; alert.runModal() } }
 }
 struct WorkspaceWindowAccessor:NSViewRepresentable {
@@ -485,6 +489,7 @@ struct WorkspaceWindowAccessor:NSViewRepresentable {
 }
 struct WorkbenchLauncher {
     @MainActor static func handleCLI() {
+#if CLAUDEX_CHECKS
 if CommandLine.arguments.contains("--window-check") {
     let env=ProcessInfo.processInfo.environment
     let fixturePath=URL(fileURLWithPath:env["CLAUDEX_NATIVE_FIXTURE_ROOT"] ?? "/").resolvingSymlinksInPath().path
@@ -492,6 +497,7 @@ if CommandLine.arguments.contains("--window-check") {
     guard fixturePath.hasPrefix(tempPath+"/") || fixturePath.hasPrefix("/private/tmp/") else {print("Window check requires a temporary fixture root");exit(1)}
     guard env["CLAUDEX_NATIVE_FIXTURE"]=="1",let root=env["CLAUDEX_NATIVE_FIXTURE_ROOT"],root.hasPrefix("/"),FileManager.default.fileExists(atPath:root+"/.local/native-token"),let raw=env["CLAUDEX_NATIVE_FIXTURE_URL"],let url=URL(string:raw),url.scheme=="http",url.host=="127.0.0.1",let port=url.port,port>0,port != 8769 else {print("Window check requires an isolated fixture root and URL");exit(1)}
 }
+#endif
 if CommandLine.arguments.contains("--trash-items") {
     let fm = FileManager.default, native = Workbench(); var moved = 0
     do {
@@ -516,6 +522,7 @@ if CommandLine.arguments.contains("--trash-items") {
     } catch { print("{\"moved\":\(moved),\"error\":\"일부 항목을 옮기지 못했습니다. 저장 공간을 새로 확인하세요.\"}") }
     exit(0)
 }
+#if CLAUDEX_CHECKS
 if CommandLine.arguments.contains("--self-check") {
     let fixture = Data(#"{"active":0,"waiting":0,"questions":1,"notifications":[{"id":2,"at":1,"kind":"question","status":""}],"notification_enabled":false}"#.utf8)
     let status = try! JSONDecoder().decode(Status.self, from: fixture)
@@ -538,5 +545,6 @@ if CommandLine.arguments.contains("--self-check") {
     print("Native status, preview boundary and quit choices passed")
     exit(0)
 }
+#endif
     }
 }

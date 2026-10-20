@@ -606,6 +606,7 @@ private func WFRequiredPaths(existing: String, paths: [String]) -> String {
     }
     return all.joined(separator:"\n")
 }
+#if CLAUDEX_CHECKS
 func workflowSelfCheck() throws {
     for status in ["queued", "running", "waiting"] {
         precondition(WFComposerCanSubmit(String(repeating: "가", count: 4000), status: status))
@@ -634,3 +635,4 @@ func workflowSelfCheck() throws {
     precondition(WFHighlighted(source,query:"").runs.allSatisfy { $0.backgroundColor == nil })
     print("Native followup file filtering and review search Unicode/case/blank-query checks passed")
 }
+#endif

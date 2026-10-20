@@ -758,6 +758,7 @@ struct NativeConversationView: View {
 
 private extension JSONValue { var chatStableID: String { nativeChatEventID(self) } }
 
+#if CLAUDEX_CHECKS
 @MainActor
 func nativeChatSelfCheck() throws {
     let visible = chatReadingAnchor([("above", CGRect(x: 0, y: -120, width: 100, height: 100)), ("partial", CGRect(x: 0, y: -20, width: 100, height: 100)), ("next", CGRect(x: 0, y: 90, width: 100, height: 100)), ("below", CGRect(x: 0, y: 500, width: 100, height: 100))], viewportHeight: 400)
@@ -840,3 +841,4 @@ func nativeChatSelfCheck() throws {
     precondition(ChatMarkdownCache.entries.countLimit == 128 && ChatMarkdownCache.entries.totalCostLimit == 8 * 1024 * 1024)
     print("Native chat stable IDs, live increments, actor selection, grouping and Markdown checks passed")
 }
+#endif

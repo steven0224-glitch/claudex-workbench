@@ -506,6 +506,7 @@ private final class LocalRedirectGuard: NSObject, URLSessionTaskDelegate, @unche
         }
         return nil
     }
+#if CLAUDEX_CHECKS
     @MainActor static func sidebarSelfCheck() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -583,5 +584,6 @@ private final class LocalRedirectGuard: NSObject, URLSessionTaskDelegate, @unche
         precondition(query("a&b=/") == "a%26b%3D%2F")
         print("Native JSON, draft, secret filtering, event merge and request validation passed")
     }
+#endif
 }
 private extension String { var nilIfEmpty: String? { isEmpty ? nil : self } }

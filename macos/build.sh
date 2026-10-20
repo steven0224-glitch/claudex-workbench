@@ -6,13 +6,18 @@ if [[ "$mode" == --build-only ]]; then shift; fi
 app="${1:-$HOME/Applications/Claudex Workbench.app}"
 build="$root/.local/macos-build"
 mkdir -p "$build"
-/usr/bin/xcodebuild -project "$root/macos/ClaudexWorkbench.xcodeproj" -scheme ClaudexWorkbench -configuration Release -derivedDataPath "$build/DerivedData" "CLAUDEX_ROOT=$root" CODE_SIGNING_ALLOWED=NO build
+xcb() { /usr/bin/xcodebuild -project "$root/macos/ClaudexWorkbench.xcodeproj" -scheme ClaudexWorkbench -configuration Release "CLAUDEX_ROOT=$root" CODE_SIGNING_ALLOWED=NO "$@" build; }
+# The --self-check / --window-check harness only exists in the CLAUDEX_CHECKS build; the installed app is built without it.
+xcb -derivedDataPath "$build/DerivedData-checks" SWIFT_ACTIVE_COMPILATION_CONDITIONS=CLAUDEX_CHECKS
+checks="$build/DerivedData-checks/Build/Products/Release/Claudex Workbench.app"
+/usr/bin/codesign --force --sign - "$checks"
+"$checks/Contents/MacOS/Workbench" --self-check
+xcb -derivedDataPath "$build/DerivedData"
 built="$build/DerivedData/Build/Products/Release/Claudex Workbench.app"
 # Xcode compiles the Composer asset and generates the legacy macOS icon together.
 [[ -s "$built/Contents/Resources/Assets.car" && -s "$built/Contents/Resources/Workbench.icns" ]]
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconName' "$built/Contents/Info.plist")" == Workbench ]]
 /usr/bin/codesign --force --sign - "$built"
-"$built/Contents/MacOS/Workbench" --self-check
 if [[ "$mode" == --build-only ]]; then
   printf 'Built: %s\n' "$built"
   exit 0

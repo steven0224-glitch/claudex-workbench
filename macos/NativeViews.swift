@@ -1117,6 +1117,7 @@ private func nativeQuotaPosition(_ index: Int, width: CGFloat, expanded: Bool) -
     return CGPoint(x: cell * (CGFloat(index) + 0.5) + (index == 3 ? 12 : 0), y: 38)
 }
 
+#if CLAUDEX_CHECKS
 func nativeQuotaSelfCheck() {
     precondition(nativeQuotaPosition(0, width: 200, expanded: true) == CGPoint(x: 50, y: 56))
     precondition(nativeQuotaPosition(3, width: 200, expanded: true) == CGPoint(x: 150, y: 176))
@@ -1158,6 +1159,7 @@ func nativeQuotaSelfCheck() {
     value["status"] = "unknown"
     precondition(nativeQuotaRemaining(value, now: now) == nil)
 }
+#endif
 
 private func nativeQuotaTime(_ value: JSONValue, compact: Bool = false) -> String? {
     guard case .number(let timestamp) = value, timestamp.isFinite, timestamp > 0 else { return nil }
