@@ -12,7 +12,7 @@ struct NativeDocumentView:NSViewRepresentable {
         let view=WKWebView(frame:.zero,configuration:config);view.navigationDelegate=context.coordinator
         view.setValue(false,forKey:"drawsBackground");context.coordinator.view=view
         Workbench.shared?.webView=view
-        if CommandLine.arguments.contains("--window-check") { print("Document created; platform registered: \(Workbench.shared != nil)") }
+        if nativeWindowCheck { print("Document created; platform registered: \(Workbench.shared != nil)") }
         view.load(URLRequest(url:state.baseURL.appendingPathComponent("native-document.html")))
         return view
     }

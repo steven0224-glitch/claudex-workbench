@@ -1,6 +1,21 @@
 import Foundation
 import Observation
 
+// Fixture/window-check switches live only in the CLAUDEX_CHECKS build; release builds see constant false/nil.
+#if CLAUDEX_CHECKS
+let nativeWindowCheck = CommandLine.arguments.contains("--window-check")
+let nativeFixtureEnvironment = ProcessInfo.processInfo.environment["CLAUDEX_NATIVE_FIXTURE"] == "1"
+let nativeVisualCheckEnvironment = ProcessInfo.processInfo.environment["CLAUDEX_NATIVE_VISUAL_CHECK"] == "1"
+let nativeFixtureRoot = nativeWindowCheck ? ProcessInfo.processInfo.environment["CLAUDEX_NATIVE_FIXTURE_ROOT"] : nil
+let nativeFixtureURLString = nativeWindowCheck ? ProcessInfo.processInfo.environment["CLAUDEX_NATIVE_FIXTURE_URL"] : nil
+#else
+let nativeWindowCheck = false
+let nativeFixtureEnvironment = false
+let nativeVisualCheckEnvironment = false
+let nativeFixtureRoot: String? = nil
+let nativeFixtureURLString: String? = nil
+#endif
+
 // Heterogeneous backend records retain their original types, including form answers.
 enum JSONValue: Codable, Sendable, Equatable, Hashable, ExpressibleByNilLiteral, ExpressibleByBooleanLiteral, ExpressibleByIntegerLiteral, ExpressibleByFloatLiteral, ExpressibleByStringLiteral, ExpressibleByArrayLiteral, ExpressibleByDictionaryLiteral {
     case null, bool(Bool), number(Double), string(String), array([JSONValue]), object([String: JSONValue])
@@ -164,7 +179,7 @@ private final class LocalRedirectGuard: NSObject, URLSessionTaskDelegate, @unche
     init(root: URL, fixtureBaseURL: URL? = nil) {
         self.root = root
         if let fixtureBaseURL {
-            precondition(ProcessInfo.processInfo.environment["CLAUDEX_NATIVE_FIXTURE"] == "1" && fixtureBaseURL.scheme == "http" && fixtureBaseURL.host == "127.0.0.1" && fixtureBaseURL.port != nil && fixtureBaseURL.port != 8769, "Fixture transport must explicitly target an isolated loopback server")
+            precondition(nativeFixtureEnvironment && fixtureBaseURL.scheme == "http" && fixtureBaseURL.host == "127.0.0.1" && fixtureBaseURL.port != nil && fixtureBaseURL.port != 8769, "Fixture transport must explicitly target an isolated loopback server")
             baseURL = fixtureBaseURL
         } else { baseURL = URL(string:"http://127.0.0.1:8769")! }
         let config = URLSessionConfiguration.ephemeral
@@ -283,7 +298,7 @@ private final class LocalRedirectGuard: NSObject, URLSessionTaskDelegate, @unche
         guard !started else { return }; started = true; defer { started = false }
         while !Task.isCancelled {
             await refresh()
-            if baseURL.port != 8769 && ProcessInfo.processInfo.environment["CLAUDEX_NATIVE_FIXTURE"] == "1" && ProcessInfo.processInfo.environment["CLAUDEX_NATIVE_VISUAL_CHECK"] == "1" { break }
+            if baseURL.port != 8769 && nativeFixtureEnvironment && nativeVisualCheckEnvironment { break }
             // ponytail: bounded polling; use the existing NDJSON stream if lower latency becomes necessary.
             do { try await Task.sleep(for: .seconds(connected ? 4 : 8)) } catch { break }
         }

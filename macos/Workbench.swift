@@ -17,7 +17,7 @@ struct Status: Decodable {
 final class Workbench: NSObject, NSWindowDelegate, NSApplicationDelegate, UNUserNotificationCenterDelegate, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate, WKScriptMessageHandler {
     static weak var shared: Workbench?
     override init() { super.init(); Self.shared = self }
-    let root = URL(fileURLWithPath: (CommandLine.arguments.contains("--window-check") ? ProcessInfo.processInfo.environment["CLAUDEX_NATIVE_FIXTURE_ROOT"] : nil) ?? Bundle.main.object(forInfoDictionaryKey: "ClaudexRoot") as? String ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Code/claudex-workbench").path)
+    let root = URL(fileURLWithPath: nativeFixtureRoot ?? Bundle.main.object(forInfoDictionaryKey: "ClaudexRoot") as? String ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Code/claudex-workbench").path)
     var item: NSStatusItem!; var timer: Timer?; var lastEvent = 0
     var initialized = false; var enabled = false; var fetching = false
     var statusLine: NSMenuItem!; var toggle: NSMenuItem!; var stop: NSMenuItem!
@@ -27,7 +27,7 @@ final class Workbench: NSObject, NSWindowDelegate, NSApplicationDelegate, UNUser
     var window: NSWindow?; weak var webView: WKWebView?; var documentReady=false; var loading = false
     lazy var binarySession=URLSession(configuration:.ephemeral,delegate:BinaryRedirectGuard(),delegateQueue:nil)
     var fixtureURL: URL? {
-        guard CommandLine.arguments.contains("--window-check"), let raw = ProcessInfo.processInfo.environment["CLAUDEX_NATIVE_FIXTURE_URL"], let url = URL(string:raw), url.scheme == "http", url.host == "127.0.0.1", url.port != nil else { return nil }
+        guard let raw = nativeFixtureURLString, let url = URL(string:raw), url.scheme == "http", url.host == "127.0.0.1", url.port != nil else { return nil }
         return url
     }
     var baseURL: URL { fixtureURL ?? URL(string:"http://127.0.0.1:8769")! }
@@ -68,7 +68,7 @@ final class Workbench: NSObject, NSWindowDelegate, NSApplicationDelegate, UNUser
         timer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in Task { @MainActor in self?.refresh() } }
         refresh()
 #if CLAUDEX_CHECKS
-        if CommandLine.arguments.contains("--window-check") {
+        if nativeWindowCheck {
             Task {await runWindowCheck()}
         }
 #endif
@@ -150,7 +150,7 @@ final class Workbench: NSObject, NSWindowDelegate, NSApplicationDelegate, UNUser
         guard validPreviewEndpoint(endpoint) || exportPath.range(of:"^/api/jobs/[a-f0-9]{32}/export$",options:.regularExpression) != nil else {alert("잘못된 다운로드 요청입니다.");return}
         request(endpoint){data,error in
             guard let data,error==nil,data.count<=50*1024*1024 else {self.alert(error?.localizedDescription ?? "다운로드 용량 제한을 초과했습니다.");return}
-            if CommandLine.arguments.contains("--window-check") {let url=FileManager.default.temporaryDirectory.appendingPathComponent("claudex-native-download-"+UUID().uuidString);do{try data.write(to:url);self.testDownloadURL=url}catch{self.alert(error.localizedDescription)};return}
+            if nativeWindowCheck {let url=FileManager.default.temporaryDirectory.appendingPathComponent("claudex-native-download-"+UUID().uuidString);do{try data.write(to:url);self.testDownloadURL=url}catch{self.alert(error.localizedDescription)};return}
             let panel=NSSavePanel();panel.nameFieldStringValue=(name as NSString).lastPathComponent
             self.presentSavePanel(panel){result in guard result == .OK,let url=panel.url else{return};do{try data.write(to:url,options:.atomic)}catch{self.alert(error.localizedDescription)}}
         }
@@ -174,7 +174,7 @@ final class Workbench: NSObject, NSWindowDelegate, NSApplicationDelegate, UNUser
     }
     func prepareReport(_ html:String,mode:String,name:String) {
         guard !reportPreparing && reportView == nil else { alert("다른 보고서의 인쇄·저장이 진행 중입니다."); return }; reportPreparing = true
-        if mode == "pdf" && !CommandLine.arguments.contains("--window-check") {
+        if mode == "pdf" && !nativeWindowCheck {
             let panel = NSSavePanel(); panel.allowedContentTypes = [.pdf]; panel.nameFieldStringValue = (name as NSString).lastPathComponent
             presentSavePanel(panel) { response in if response == .OK, let url = panel.url { self.loadReport(html,mode:mode,destination:url) } else { self.reportPreparing = false } }
         } else {
@@ -206,7 +206,7 @@ final class Workbench: NSObject, NSWindowDelegate, NSApplicationDelegate, UNUser
     func reportCompleted(success:Bool) {
         if reportMode == "pdf" {
             if success, let url = reportDestination, (try? url.resourceValues(forKeys:[.fileSizeKey]).fileSize ?? 0) ?? 0 > 0 {
-                if CommandLine.arguments.contains("--window-check") { testReportURL = url }
+                if nativeWindowCheck { testReportURL = url }
                 else { state.error = "PDF를 저장했습니다: "+url.path }
             } else { alert("PDF 저장에 실패했습니다. 저장 위치와 권한을 확인하세요.") }
         }
@@ -274,7 +274,7 @@ final class Workbench: NSObject, NSWindowDelegate, NSApplicationDelegate, UNUser
     }
     func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) { download.delegate = self }
     func download(_ download: WKDownload, decideDestinationUsing response: URLResponse, suggestedFilename: String, completionHandler: @escaping @MainActor @Sendable (URL?) -> Void) {
-        if CommandLine.arguments.contains("--window-check") {
+        if nativeWindowCheck {
             let url = FileManager.default.temporaryDirectory.appendingPathComponent("claudex-download-" + UUID().uuidString + ".txt")
             testDownloadURL = url; completionHandler(url); return
         }
@@ -350,7 +350,7 @@ final class Workbench: NSObject, NSWindowDelegate, NSApplicationDelegate, UNUser
         return panel
     }
     func applicationShouldTerminate(_ sender:NSApplication) -> NSApplication.TerminateReply {
-        if CommandLine.arguments.contains("--window-check") { return .terminateNow }
+        if nativeWindowCheck { return .terminateNow }
         if reportPreparing || reportView != nil { alert("인쇄·PDF 저장을 마치거나 취소한 뒤 종료하세요."); return .terminateCancel }
         if terminationPending { return .terminateCancel }; terminationPending = true
         request("/api/native/status") { data,_ in
@@ -490,7 +490,7 @@ struct WorkspaceWindowAccessor:NSViewRepresentable {
 struct WorkbenchLauncher {
     @MainActor static func handleCLI() {
 #if CLAUDEX_CHECKS
-if CommandLine.arguments.contains("--window-check") {
+if nativeWindowCheck {
     let env=ProcessInfo.processInfo.environment
     let fixturePath=URL(fileURLWithPath:env["CLAUDEX_NATIVE_FIXTURE_ROOT"] ?? "/").resolvingSymlinksInPath().path
     let tempPath=FileManager.default.temporaryDirectory.resolvingSymlinksInPath().path
