@@ -3,6 +3,7 @@ import asyncio
 from contextvars import ContextVar
 import dataclasses
 from datetime import datetime
+import hashlib
 import importlib.util
 import json
 import os
@@ -123,6 +124,27 @@ def scoped_access(cfg, name, inputs):
     return False
 
 
+CLAUDE_SETTINGS = ('.claude', '.mcp.json')
+
+
+def settings_fingerprint(project):
+    """Content hashes of the project files Claude loads as settings, hooks, skills, agents and MCP servers.
+
+    Git-ignored files count too: settings.local.json is usually ignored.
+    """
+    root, found = Path(project), {}
+    for name in CLAUDE_SETTINGS:
+        top = root / name
+        paths = [top] if top.is_file() or top.is_symlink() else sorted(p for p in top.rglob('*') if p.is_file() or p.is_symlink()) if top.is_dir() else []
+        for path in paths[:2000]:
+            key = path.relative_to(root).as_posix()
+            try:
+                found[key] = 'link:' + os.readlink(path) if path.is_symlink() else hashlib.sha256(path.read_bytes()).hexdigest()
+            except OSError:
+                found[key] = 'unreadable'
+    return found
+
+
 def scoped_settings(cfg):
     """Use the native OS sandbox, never a blanket Bash permission override."""
     project, scratch = str(Path(cfg['project']).resolve()), str(Path(cfg['scratch_dir']).resolve())
@@ -199,6 +221,7 @@ class Delegator:
 SENSITIVE_KEYS = {key.replace('_', '') for key in SENSITIVE} | {'idtoken', 'cookie'}
 STDERR_SECRET = re.compile(r'''(["']?\b(?:(?:api|access|refresh|id|bearer)[-_]?(?:key|token)|client[-_]?secret|authorization|password|secret|cookie)\b["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;}\]]+)''', re.I)
 STDERR_SCHEME = re.compile(r'\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+', re.I)
+ANSI = re.compile(r'\x1b\[[0-9;?]*[ -/]*[@-~]')  # Terminal colour a CLI keeps on a pipe.
 
 
 def redact(value):
@@ -309,7 +332,7 @@ class StderrRecords:
         self.lines = []
 
     def feed(self, line):
-        line = line.rstrip('\r\n')
+        line = ANSI.sub('', line.rstrip('\r\n'))
         out = []
         if self.lines:
             if line[:1].isspace():
@@ -395,6 +418,9 @@ class Bridge:
         emit('question', id=qid, question_type=kind, message=message, **fields)
         try:
             return await future
+        except asyncio.CancelledError:
+            emit('question_resolved', id=qid)  # The provider stopped waiting; the host withdraws the question.
+            raise
         finally:
             self.pending.pop(qid, None)
 
@@ -534,6 +560,11 @@ async def claude(cfg, bridge):
     executable = cli_path('claude')
     if not executable:
         raise RuntimeError('A macOS Claude CLI is required. Set CLAUDEX_CLAUDE_CLI to the claude executable.')
+    trusted = cfg.get('settings_fingerprint')
+    if trusted is not None and settings_fingerprint(cfg['project']) != trusted:
+        # Another agent may have written hooks or allow rules that this session would load.
+        raise RuntimeError('이 단계 중 프로젝트의 Claude 설정(.claude/, .mcp.json)이 바뀌어 Claude 세션을 시작하지 않았습니다. '
+                           '단계가 끝난 뒤 변경을 확인하고 이어서 실행하세요.')
     research = cfg['kind'] != 'code'
     readonly = cfg.get('readonly', False)
     delegator = Delegator(cfg, bridge)
@@ -682,7 +713,7 @@ async def codex(cfg, bridge):
     pending, serial = {}, 0
     completed = asyncio.get_running_loop().create_future()
     finals, seen = [], {}
-    handlers = set()
+    handlers, requests = set(), {}
     active_turn = {}
 
     def note_limits(snapshot):
@@ -817,6 +848,12 @@ async def codex(cfg, bridge):
                     task = asyncio.create_task(handle_request(msg))
                     handlers.add(task)
                     task.add_done_callback(handlers.discard)
+                    requests[msg['id']] = task
+                    task.add_done_callback(lambda _t, rid=msg['id']: requests.pop(rid, None))
+                elif method == 'serverRequest/resolved':
+                    task = requests.pop(params.get('requestId'), None)
+                    if task and not task.done():
+                        task.cancel()  # Answered elsewhere or its turn ended; send no reply.
                 elif method == 'item/started':
                     item = params.get('item', {})
                     if item.get('type') not in ('reasoning', 'agentMessage', 'userMessage'):
