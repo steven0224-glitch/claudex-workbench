@@ -1,10 +1,9 @@
-"""Synthetic trust-boundary checks: agent-written Claude settings, withdrawn questions, stderr colour."""
+"""Synthetic trust-boundary checks: agent-written Claude settings and stderr colour."""
 import asyncio
 import io
 import json
-from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import Mock, patch
 
 import test_app
 import providers
@@ -75,58 +74,6 @@ class ClaudeTrustTests(unittest.TestCase):
         self.assertNotIn('settings_pending', job)
         _, cfg = self.stage(job, 'final_review', 'claude')
         self.assertEqual(set(cfg['settings_fingerprint']), {'.claude/settings.local.json'})
-
-
-class WithdrawnQuestionTests(unittest.TestCase):
-    setUp = test_app.WorkbenchTests.setUp
-    tearDown = test_app.WorkbenchTests.tearDown
-    create = test_app.WorkbenchTests.create
-
-    def test_codex_withdrawal_cancels_the_question_without_a_reply(self):
-        messages, queue, emitted = [], asyncio.Queue(), []
-        push = lambda *items: [queue.put_nowait(json.dumps(i).encode() + b'\n') for i in items]
-        class Input:
-            def write(self, raw):
-                msg = json.loads(raw); messages.append(msg)
-                if 'id' not in msg or 'method' not in msg: return
-                method = msg['method']
-                response = {'thread': {'id': 'thread-1'}} if method.startswith('thread/') else {'config': {}} if method == 'config/read' else {}
-                push({'id': msg['id'], 'result': response})
-                if method == 'turn/start':
-                    push({'id': 77, 'method': 'item/commandExecution/requestApproval', 'params': {'reason': 'synthetic'}})
-            async def drain(self): pass
-        def emit(kind, **data):
-            emitted.append({'kind': kind, **data})
-            if kind == 'question':  # The provider withdraws while the user has not answered.
-                push({'method': 'serverRequest/resolved', 'params': {'threadId': 'thread-1', 'requestId': 77}},
-                     {'method': 'item/completed', 'params': {'item': {'type': 'agentMessage', 'phase': 'final_answer', 'text': 'OK'}}},
-                     {'method': 'turn/completed', 'params': {'turn': {'status': 'completed'}}})
-        proc = Mock(stdin=Input(), stdout=SimpleNamespace(readline=queue.get),
-                    stderr=SimpleNamespace(readline=AsyncMock(return_value=b'')), returncode=None, wait=AsyncMock())
-        cfg = {'provider': 'codex', 'project': '.', 'artifact_dir': '.', 'kind': 'code', 'port': 8769, 'prompt': 'Synthetic task', 'execution': SELECTION}
-        with patch('providers.installed_runner', return_value=(SimpleNamespace(cli_prefix=lambda *_: ['codex']), None)), \
-                patch('providers.cli_path', return_value='codex'), patch('providers.asyncio.create_subprocess_exec', return_value=proc), \
-                patch('providers.emit', side_effect=emit):
-            self.assertEqual(asyncio.run(providers.codex(cfg, providers.Bridge())), 'OK')
-        question = next(e for e in emitted if e['kind'] == 'question')
-        self.assertIn({'kind': 'question_resolved', 'id': question['id']}, emitted)
-        self.assertFalse([m for m in messages if m.get('id') == 77])
-
-    def test_host_withdraws_a_waiting_question_and_keeps_reading(self):
-        job = self.create(lead='codex', kind='code', execution=SELECTION)
-        events = [{'kind': 'question', 'id': 'q1', 'question_type': 'approval', 'message': 'synthetic'},
-                  {'kind': 'question_resolved', 'id': 'q1'}, {'kind': 'result', 'text': 'OK'}]
-        written = []
-        class Input(io.StringIO):
-            def write(self, text):
-                written.append(text); return super().write(text)
-        proc = Mock(pid=123, stdin=Input(), stdout=io.StringIO(''.join(json.dumps(e) + '\n' for e in events)), returncode=0, poll=lambda: None)
-        with patch('app.Job', return_value=Mock()), patch('app.subprocess.Popen', return_value=proc):
-            self.assertEqual(self.manager.stage(job, 'work', provider='codex'), 'OK')
-        self.assertEqual(len(written), 1)  # Only the worker config; no answer was sent.
-        self.assertEqual(self.manager.store.questions(job['id']), [])
-        status = self.manager.store.db.execute("SELECT status FROM questions WHERE id='q1'").fetchone()[0]
-        self.assertEqual(status, 'expired')
 
 
 if __name__ == '__main__':

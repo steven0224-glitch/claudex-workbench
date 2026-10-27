@@ -418,9 +418,6 @@ class Bridge:
         emit('question', id=qid, question_type=kind, message=message, **fields)
         try:
             return await future
-        except asyncio.CancelledError:
-            emit('question_resolved', id=qid)  # The provider stopped waiting; the host withdraws the question.
-            raise
         finally:
             self.pending.pop(qid, None)
 
@@ -713,7 +710,7 @@ async def codex(cfg, bridge):
     pending, serial = {}, 0
     completed = asyncio.get_running_loop().create_future()
     finals, seen = [], {}
-    handlers, requests = set(), {}
+    handlers = set()
     active_turn = {}
 
     def note_limits(snapshot):
@@ -848,12 +845,6 @@ async def codex(cfg, bridge):
                     task = asyncio.create_task(handle_request(msg))
                     handlers.add(task)
                     task.add_done_callback(handlers.discard)
-                    requests[msg['id']] = task
-                    task.add_done_callback(lambda _t, rid=msg['id']: requests.pop(rid, None))
-                elif method == 'serverRequest/resolved':
-                    task = requests.pop(params.get('requestId'), None)
-                    if task and not task.done():
-                        task.cancel()  # Answered elsewhere or its turn ended; send no reply.
                 elif method == 'item/started':
                     item = params.get('item', {})
                     if item.get('type') not in ('reasoning', 'agentMessage', 'userMessage'):

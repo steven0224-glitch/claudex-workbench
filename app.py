@@ -2,7 +2,6 @@
 import argparse
 import asyncio
 import base64
-import collections
 import hashlib
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -10,7 +9,6 @@ import json
 import mimetypes
 import os
 from pathlib import Path
-import queue
 import re
 import secrets
 import sqlite3
@@ -287,11 +285,6 @@ class Store:
         with self.lock:
             row = self.db.execute('SELECT status,answer FROM questions WHERE id=?', (qid,)).fetchone()
             return json.loads(row[1]) if row and row[0] == 'answered' else None
-
-    def expire_question(self, job, qid):
-        with self.lock:
-            self.db.execute("UPDATE questions SET status='expired' WHERE id=? AND job=? AND status='pending'", (qid, job))
-            self.db.commit()
 
     def expire(self, job):
         with self.lock:
@@ -631,7 +624,7 @@ class Manager:
             self.domains[job['id']] = job['domain']
             self.compute.add(job['id'])
 
-    def human(self, job, event, proc, withdrawn=lambda: False):
+    def human(self, job, event, proc):
         jid = job['id']
         paused_at = time.monotonic()
         self.store.question(jid, event)
@@ -646,8 +639,7 @@ class Manager:
                     self.store.expire(jid)
                     raise RuntimeError('답변 대기 중 작업자가 종료되었습니다. 질문을 만료 처리했습니다.')
                 answer = self.store.get_answer(event['id'])
-                gone = answer is None and withdrawn()
-                if (answer is not None or gone) and len(self.compute) < self.limit:
+                if answer is not None and len(self.compute) < self.limit:
                     self.compute.add(jid)
                     if jid in self.workers:
                         self.workers[jid]['started'] += time.monotonic() - paused_at
@@ -656,8 +648,6 @@ class Manager:
                     self.update(job, status='running')
                     break
                 self.cv.wait(.2)
-        if gone:
-            return  # The provider stopped waiting; the worker continues without an answer.
         proc.stdin.write(json.dumps({'id': event['id'], 'answer': answer}, ensure_ascii=False) + '\n')
         proc.stdin.flush()
 
@@ -737,19 +727,7 @@ class Manager:
                         if item['id'] in delivered and item['status'] == 'pending':
                             item.update(status='delivered', phase=phase, delivered_at=time.time())
                     self.store.save(job)
-            # A reader thread keeps consuming output while a question waits, so a withdrawn question is seen.
-            lines, deferred, withdrawn, outcome = queue.Queue(), collections.deque(), set(), {}
-
-            def read():
-                try:
-                    for raw in proc.stdout:
-                        lines.put(raw)
-                except (OSError, ValueError):
-                    pass  # The pipe closes during cleanup after a failure.
-                lines.put(None)
-            threading.Thread(target=read, daemon=True, name='worker-output-' + jid[:8]).start()
-
-            def record(line):
+            for line in proc.stdout:
                 with self.cv:
                     self.workers[jid].update(last_output=time.monotonic(), seen_output=True)
                 self.interrupted(jid)
@@ -758,58 +736,23 @@ class Manager:
                 except ValueError:
                     self.store.event(jid, {'kind': 'diagnostic', 'actor': actor, 'text': '비정형 작업자 출력은 진단 로그에 남겼습니다.'})
                     stderr.write(line)
-                    return None
+                    continue
                 event['actor'] = event.get('provider', actor) if event.get('subagent_id') else actor
                 event['phase'] = phase
                 self.store.event(jid, event)
-                return event
-
-            def apply(event):
-                if event['kind'] == 'session' and event.get('session_id') and cfg['mode'] != 'review' and not event.get('subagent_id'):
+                if event['kind'] == 'question':
+                    self.human(job, event, proc)
+                elif event['kind'] == 'session' and event.get('session_id') and cfg['mode'] != 'review' and not event.get('subagent_id'):
                     job['session_id'] = event['session_id']
                     self.store.save(job)
                 elif event['kind'] == 'result':
-                    outcome['result'] = event.get('text', '')
+                    result = event.get('text', '')
                 elif event['kind'] == 'failure':
-                    outcome['failure'] = event.get('error')
+                    failure = event.get('error')
                 elif event['kind'] == 'rate_limit':
                     self.note_quota(event)
-                elif event['kind'] == 'question_resolved':
-                    withdrawn.add(event.get('id'))
-                    self.store.expire_question(jid, event.get('id'))
                 with self.cv:
                     self.cv.notify_all()
-
-            def drain():
-                while True:
-                    try:
-                        line = lines.get_nowait()
-                    except queue.Empty:
-                        return
-                    if line is None:
-                        lines.put(None)  # Leave end of output for the main loop.
-                        return
-                    event = record(line)
-                    if event and event['kind'] == 'question':
-                        deferred.append(event)  # Asked after the current one is settled.
-                    elif event:
-                        apply(event)
-
-            while True:
-                if deferred:
-                    event = deferred.popleft()
-                else:
-                    line = lines.get()
-                    if line is None:
-                        break
-                    if not (event := record(line)):
-                        continue
-                if event['kind'] == 'question':
-                    if event['id'] not in withdrawn:
-                        self.human(job, event, proc, lambda qid=event['id']: (drain(), qid in withdrawn)[1])
-                else:
-                    apply(event)
-            result, failure = outcome.get('result'), outcome.get('failure')
             proc.wait(timeout=10)
             self.interrupted(jid)
             if proc.returncode or failure or result is None:
