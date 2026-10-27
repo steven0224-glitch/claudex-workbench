@@ -575,6 +575,39 @@ class Manager:
             self.update(job, status='queued', error=None, resuming=True, archived=False)
         self.launch(job)
 
+    def compact(self, jid):
+        with self.cv:
+            if self.closing: raise ValueError('서버가 종료 중입니다. 작업실을 다시 여세요.')
+            job = self.jobs[jid]
+            if job['status'] not in ('interrupted', 'failed', 'blocked') or jid in self.domains:
+                raise ValueError('멈춘 작업만 컨텍스트를 압축할 수 있습니다.')
+            if job.get('lead') != 'codex' or not job.get('session_id'):
+                raise ValueError('기록된 Codex 담당자 세션이 있는 작업만 압축할 수 있습니다.')
+            prior = {key: job.get(key) for key in ('status', 'phase', 'error')}
+            self.cancelled.discard(jid)
+            self.update(job, status='queued')
+        threading.Thread(target=self.run_compaction, args=(job, prior), daemon=True, name='compact-' + jid[:8]).start()
+
+    def run_compaction(self, job, prior):
+        jid = job['id']
+        try:
+            self.acquire(job)
+            self.stage(job, 'compact', provider='codex', compact_only=True)
+            self.store.event(jid, {'kind': 'message', 'actor': 'host', 'text': 'Codex 컨텍스트를 압축했습니다. 이어서 실행하면 압축된 세션을 사용합니다.'})
+        except Stopped:
+            self.store.event(jid, {'kind': 'diagnostic', 'actor': 'host', 'text': '컨텍스트 압축을 중단했습니다.'})
+        except Exception as exc:
+            self.store.event(jid, {'kind': 'diagnostic', 'actor': 'host', 'text': '컨텍스트 압축 실패: ' + str(exc)})
+        finally:
+            with self.cv:
+                self.compute.discard(jid)
+                if jid not in self.workers:
+                    self.domains.pop(jid, None)
+                    self.update(job, **prior)  # Compaction changes no project state; the job stays where it was.
+                else:
+                    self.update(job, status='blocked', error='작업자 정리가 확인되지 않아 프로젝트 잠금을 유지합니다. 앱을 종료해 프로세스를 정리하세요.')
+                self.cv.notify_all()
+
     def interrupted(self, jid):
         if self.closing or jid in self.cancelled:
             raise Stopped()
@@ -646,6 +679,9 @@ class Manager:
             'runner': os.environ.get('CLAUDEX_RUNNER'), **extra}
         cfg.update(execution=execution, **execution[actor], orchestrator_skill=skill,
                    subagents=execution['subagents'] and (phase == 'work' or execution['tier'] == 'orchestrated'))
+        if actor == 'codex' and cfg['mode'] == 'work' and cfg['session_id'] and not cfg.get('compact_only'):
+            cfg['compact_first'] = workflows.compaction_due(
+                self.store.events(job=jid, limit=200, kinds=['context', 'compaction']), cfg['session_id'])
         self.store.event(jid, {'kind': 'execution', 'actor': actor, 'phase': phase,
             'model': cfg['model'], 'effort': cfg['effort'], 'subagents': cfg['subagents'] and cfg['mode'] != 'review',
             'review_coordination': cfg['subagents'] and cfg['mode'] == 'review'})
@@ -1212,7 +1248,7 @@ class Handler(BaseHTTPRequestHandler):
                         self.manager.store.save(job)
                         result = {'ok': True}
                 self.reply(result)
-            elif re.fullmatch(r'/api/jobs/[a-f0-9]{32}/(stop|resume|extend-review|answer)', path):
+            elif re.fullmatch(r'/api/jobs/[a-f0-9]{32}/(stop|resume|extend-review|compact|answer)', path):
                 _, _, _, jid, action = path.split('/')
                 if jid not in self.manager.jobs:
                     raise KeyError('없는 작업입니다.')
@@ -1222,6 +1258,8 @@ class Handler(BaseHTTPRequestHandler):
                     self.manager.resume(jid, approval=values.get('approval_mode'), execution=values.get('execution'))
                 elif action == 'extend-review':
                     self.manager.resume(jid, extend_review=True, approval=values.get('approval_mode'), execution=values.get('execution'))
+                elif action == 'compact':
+                    self.manager.compact(jid)
                 else:
                     qid, answer = values.get('question'), values.get('answer')
                     if not isinstance(qid, str) or not isinstance(answer, dict):

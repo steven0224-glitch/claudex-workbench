@@ -342,6 +342,7 @@ def usage(manager, jid):
     completed = sum(e.get('state') == 'completed' for e in children)
     failed = sum(e.get('state') == 'failed' for e in children)
     return {'subagents': {'started': started, 'completed': completed, 'failed': failed},
+            'context': context_state(manager.store.events(job=jid, limit=200, kinds=('context', 'compaction'))),
             'observed_calls': job.get('stage_calls', 0) + started,
             'records': records, 'active_seconds': seconds, 'calls': job.get('stage_calls', 0), 'limits': job.get('limits', {}),
             'note': '실행 시간은 질문 대기를 제외합니다. 호출 수는 최상위 단계 시작 횟수이며 내부 API·서브에이전트 호출 수가 아닙니다. 사용량 원문은 제공자 보고값이고 누적값을 합산하지 않습니다.'}
@@ -349,6 +350,30 @@ def usage(manager, jid):
 
 class QuotaWarning(ValueError):
     pass
+
+
+COMPACT_AT = 80  # Percent of the Codex context window at which a resumed stage compacts first.
+
+
+def context_state(events):
+    """Latest context report and compaction of each lead session; subagents keep their own windows."""
+    state = {}
+    for e in events:
+        if e.get('kind') in ('context', 'compaction') and e.get('provider') and not e.get('subagent_id'):
+            state.setdefault(e['provider'], {})[e['kind']] = {k: e.get(k) for k in
+                ('pct', 'used', 'window', 'estimated', 'status', 'reason', 'error', 'phase', 'at') if e.get(k) is not None}
+    return state
+
+
+def compaction_due(events, session_id):
+    for e in reversed(events):
+        if e.get('provider') != 'codex' or e.get('subagent_id') or e.get('thread_id') != session_id:
+            continue
+        if e.get('kind') == 'compaction' and e.get('status') == 'completed':
+            return False  # A finished compaction supersedes the earlier report.
+        if e.get('kind') == 'context':
+            return e.get('pct', 0) >= COMPACT_AT
+    return False
 
 
 PROVIDER_NAMES = {'claude': 'Claude', 'codex': 'Codex'}

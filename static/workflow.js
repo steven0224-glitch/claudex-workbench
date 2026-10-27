@@ -71,7 +71,7 @@ function compactTimeline(events){
   const seen=[],groups=[],internal=[];
   for(const e of events){
     seen.push(e);
-    if(['status','result','usage','environment','rate_limit'].includes(e.kind))continue;
+    if(['status','result','usage','environment','rate_limit','context'].includes(e.kind))continue;
     const actor=e.actor||'host';let model=['claude','codex'].includes(actor)?modelState(job,e.subagent_id?seen.filter(x=>x.subagent_id===e.subagent_id).map(({subagent_id,...x})=>x):seen,actor):null;
     if(model&&!model.observed&&e.kind==='review'){
       const started=seen.filter(x=>x.actor===actor&&x.kind==='execution').at(-1)?.at||job.created;
@@ -111,7 +111,7 @@ function compactTimeline(events){
   }
 }
 async function refreshWorkflow(force=false){
-  if(!state.detail)return;const job=state.detail.job,jid=job.id,key=JSON.stringify([jid,job.updated,job.limits,job.decisions,state.detail.events.filter(e=>['review','decision','restore','usage','status','execution'].includes(e.kind)).at(-1)?.id,state.jobs.filter(j=>j.parent_id===jid)]);
+  if(!state.detail)return;const job=state.detail.job,jid=job.id,key=JSON.stringify([jid,job.updated,job.limits,job.decisions,state.detail.events.filter(e=>['review','decision','restore','usage','status','execution','context','compaction'].includes(e.kind)).at(-1)?.id,state.jobs.filter(j=>j.parent_id===jid)]);
   if(!force&&key===workflowKey)return;workflowKey=key;
   try{const d=await api(`/api/jobs/${jid}/workflow`);if(state.selected!==jid||workflowKey!==key)return;workflowData=d;renderFlow(d);renderDecisions(d);renderUsage(d.usage);}catch(e){workflowKey='';notice(e.message);}
 }
@@ -141,7 +141,15 @@ function openFollowup(purpose){const j=state.detail.job;$('followup-purpose').va
   else scope.append(node('p','원본 편집 없이 현재 자료와 이전 결과를 읽는 후속 작업입니다.'));
   $('followup-required').value=(j.required_files||[]).join('\n');$('followup-dialog').showModal();
 }
-function renderUsage(u){const target=$('usage-panel');target.replaceChildren();target.append(node('p',state.detail.job.stage_calls===undefined?'이전 작업 · 시간과 단계 횟수 미집계':`실행 ${Math.round(u.active_seconds/60)}분 · 단계 시작 ${u.calls}회`));target.append(node('p',`관찰된 세션 시작 ${u.observed_calls??u.calls}회 · 하위 작업 ${u.subagents?.started??0}회 (완료 ${u.subagents?.completed??0} · 실패 ${u.subagents?.failed??0})`));const controls=node('div',undefined,'limit-grid');
+function renderContext(target,ctx){
+  const k=n=>Math.round(n/1000)+'k',parts=[];
+  for(const p of ['codex','claude']){const c=ctx[p]?.context;if(c)parts.push(`${names[p]} ${c.estimated?'약 ':''}${c.pct}% (${k(c.used)}/${k(c.window)})${c.estimated?' · 추정':''}`);}
+  target.append(node('p',parts.length?'컨텍스트 '+parts.join(' · '):'컨텍스트 보고 없음 · 0으로 추정하지 않습니다.',parts.length?undefined:'quiet'));
+  for(const p of ['codex','claude']){const c=ctx[p]?.compaction;if(!c)continue;
+    const how=c.reason==='threshold'?' (자동 · 80% 이상)':c.reason==='manual'?' (수동)':'';
+    target.append(node('p',`${names[p]} 압축 ${({started:'시작됨',completed:'완료',failed:'실패'})[c.status]||c.status}${how} · ${new Date(c.at*1000).toLocaleString()}${c.error?' · '+c.error:''}`,c.status==='failed'?'form-error':'quiet'));}
+}
+function renderUsage(u){const target=$('usage-panel');target.replaceChildren();target.append(node('p',state.detail.job.stage_calls===undefined?'이전 작업 · 시간과 단계 횟수 미집계':`실행 ${Math.round(u.active_seconds/60)}분 · 단계 시작 ${u.calls}회`));target.append(node('p',`관찰된 세션 시작 ${u.observed_calls??u.calls}회 · 하위 작업 ${u.subagents?.started??0}회 (완료 ${u.subagents?.completed??0} · 실패 ${u.subagents?.failed??0})`));renderContext(target,u.context||{});const controls=node('div',undefined,'limit-grid');
   const draftKey='limits:'+state.selected,draft=state.drafts[draftKey]||u.limits;const values={};for(const [key,label,max] of [['minutes','실행 시간 한도(분)',1440],['calls','단계 시작 한도(회)',100]]){const wrap=node('label',label),input=node('input');input.type='number';input.min=0;input.max=max;input.value=draft[key]??0;values[key]=input;input.addEventListener('input',()=>{state.drafts[draftKey]={minutes:values.minutes.value,calls:values.calls.value};});wrap.append(input);controls.append(wrap);}
   controls.append(button('한도 저장',async()=>{await api(`/api/jobs/${state.selected}/limits`,{minutes:Number(values.minutes.value),calls:Number(values.calls.value)});delete state.drafts[draftKey];saveDrafts();await refreshWorkflow(true);}));target.append(controls,node('p','0은 제한 없음입니다. 한도는 작업별 누적값이며 재개해도 초기화하지 않습니다.','quiet'),node('p',u.note,'quiet'));
   const records=remembered(node('details'),state.selected+':usage');records.append(node('summary',`제공자 사용량 기록 ${u.records.length}개`));let built=false;const fill=()=>{if(!records.open||built)return;built=true;for(const r of u.records)records.append(detailBox((names[r.actor]||r.actor)+' · '+new Date(r.at*1000).toLocaleString(),r.usage));};records.addEventListener('toggle',fill);fill();target.append(records);if(!u.records.length)target.append(node('p','제공자가 보고한 사용량이 없습니다. 0으로 추정하지 않습니다.','quiet'));

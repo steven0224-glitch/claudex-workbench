@@ -18,6 +18,7 @@ from processes import exit_with_parent
 SENSITIVE = {'authorization', 'api_key', 'access_token', 'refresh_token', 'password', 'secret', 'client_secret', 'bearer_token'}
 EVENT_CONTEXT = ContextVar('event_context', default={})
 EFFORTS = ('low', 'medium', 'high')
+COMPACT_TIMEOUT = 300
 DELEGATE_MODELS = {'claude': {'claude-sonnet-5-5', 'claude-opus-5-5'}, 'codex': {'gpt-6.1-sol'}}
 DELEGATE_EFFORTS = {model: {'low', 'medium', 'high'} for models in DELEGATE_MODELS.values() for model in models}
 DELEGATE_SCHEMA = {'type': 'object', 'properties': {
@@ -195,9 +196,14 @@ class Delegator:
             EVENT_CONTEXT.reset(token)
 
 
+SENSITIVE_KEYS = {key.replace('_', '') for key in SENSITIVE} | {'idtoken', 'cookie'}
+STDERR_SECRET = re.compile(r'''(["']?\b(?:(?:api|access|refresh|id|bearer)[-_]?(?:key|token)|client[-_]?secret|authorization|password|secret|cookie)\b["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;}\]]+)''', re.I)
+STDERR_SCHEME = re.compile(r'\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+', re.I)
+
+
 def redact(value):
     if isinstance(value, dict):
-        return {k: '[redacted]' if k.lower() in SENSITIVE else redact(v) for k, v in value.items()}
+        return {k: '[redacted]' if re.sub(r'[-_]', '', k.lower()) in SENSITIVE_KEYS else redact(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
         return [redact(v) for v in value]
     if isinstance(value, str):
@@ -210,6 +216,11 @@ def emit(kind, **data):
     if kind in ('tool', 'tool_result', 'diagnostic', 'hook', 'environment'):
         data = bounded(data)
     print(json.dumps(redact({'kind': kind, **data}), ensure_ascii=False, default=str), flush=True)
+
+
+def diagnose(records):
+    for text in records:
+        emit('diagnostic', text=text)
 
 
 def bounded(value):
@@ -256,6 +267,73 @@ def recovery_hint(seen):
         return '한도 복구 후 이어서 실행하세요. '
     return ('제공자 보고 리셋 예정 ' + time.strftime('%m-%d %H:%M', time.localtime(max(times)))
             + ' 이후 이어서 실행하세요(복구 보장은 아님). ')
+
+
+def codex_context(usage):
+    usage = usage if isinstance(usage, dict) else {}
+    used, window = (usage.get('last') or {}).get('totalTokens'), usage.get('modelContextWindow')
+    if not isinstance(used, int) or not isinstance(window, int) or window <= 0:
+        return None  # A missing report is not zero use.
+    return {'provider': 'codex', 'used': used, 'window': window, 'pct': round(used * 100 / window, 1), 'estimated': False}
+
+
+def claude_context(report):
+    report = report if isinstance(report, dict) else {}
+    used, window, pct = report.get('totalTokens'), report.get('rawMaxTokens'), report.get('percentage')
+    if not isinstance(used, int) or not isinstance(window, int) or window <= 0:
+        return None
+    if not isinstance(pct, (int, float)):
+        pct = used * 100 / window
+    # The CLI counts from the previous response and local estimates.
+    return {'provider': 'claude', 'used': used, 'window': window, 'pct': round(pct, 1), 'estimated': True}
+
+
+def redact_record(text):
+    if text.lstrip()[:1] in ('{', '['):
+        try:
+            return json.dumps(redact(json.loads(text)), ensure_ascii=False)
+        except ValueError:
+            pass
+    return STDERR_SECRET.sub(r'\1[redacted]', STDERR_SCHEME.sub(r'\1 [redacted]', text))
+
+
+class StderrRecords:
+    """Joins a payload printed over several stderr lines so redaction sees its keys and values together.
+
+    Pretty-printed JSON and Node util.inspect dumps open with a line ending in { or [, indent their
+    body, and close at the opening column; any other line is a record of its own.
+    """
+    LIMIT = 64 * 1024
+
+    def __init__(self):
+        self.lines = []
+
+    def feed(self, line):
+        line = line.rstrip('\r\n')
+        out = []
+        if self.lines:
+            if line[:1].isspace():
+                self.lines.append(line)
+                return [self.take()] if sum(map(len, self.lines)) > self.LIMIT else []
+            if line.lstrip()[:1] in ('}', ']'):
+                self.lines.append(line)
+                return [self.take()]
+            out.append(self.take())
+        if line.rstrip().endswith(('{', '[')):
+            self.lines.append(line)
+            return out
+        return out + [redact_record(line)]
+
+    def flush(self):
+        return [self.take()] if self.lines else []
+
+    def take(self):
+        text, self.lines = '\n'.join(self.lines), []
+        return redact_record(text)
+
+
+class CompactionFailed(RuntimeError):
+    """The compaction turn ended without success; the thread itself is still usable."""
 
 
 def final_answer(messages):
@@ -536,9 +614,10 @@ async def claude(cfg, bridge):
         disallowed_tools=['Agent', 'Task', 'Workflow'],
         hooks={'PreToolUse': [HookMatcher(hooks=[gate], timeout=86400)]},
         include_hook_events=True, max_turns=cfg.get('max_turns', 80),
-        stderr=lambda text: emit('diagnostic', text=text),
+        stderr=lambda text: diagnose(stderr_records.feed(text)),
     )
-    final, seen = None, {}
+    final, seen, session = None, {}, None
+    stderr_records = StderrRecords()
     async with ClaudeSDKClient(options=options) as client:
         await client.query(cfg['prompt'])
         async for message in client.receive_response():
@@ -548,6 +627,9 @@ async def claude(cfg, bridge):
                 emit('runtime_environment', **claude_runtime_environment(message.data))
             elif isinstance(message, SystemMessage) and message.subtype in ('hook_started', 'hook_response'):
                 emit('hook', name=getattr(message, 'hook_event_name', None), status=message.subtype)
+            elif isinstance(message, SystemMessage) and message.subtype == 'compact_boundary':
+                emit('compaction', provider='claude', status='completed',
+                     trigger=(message.data.get('compact_metadata') or {}).get('trigger'))
             elif isinstance(message, AssistantMessage):
                 for block in message.content:
                     if isinstance(block, TextBlock):
@@ -562,6 +644,7 @@ async def claude(cfg, bridge):
                 seen.update({w['window']: w for w in limit['windows']})
                 emit('rate_limit', **limit)
             elif isinstance(message, ResultMessage):
+                session = message.session_id
                 emit('session', session_id=message.session_id)
                 emit('usage', usage=message.usage)
                 if message.is_error:
@@ -574,6 +657,13 @@ async def claude(cfg, bridge):
                 final = message.result or ''
             elif 'hook' in type(message).__name__.lower() and dataclasses.is_dataclass(message):
                 emit('hook', event=dataclasses.asdict(message))
+        try:
+            state = claude_context(await asyncio.wait_for(client.get_context_usage(), 2))
+        except Exception:
+            state = None  # Advisory: an older CLI or a slow answer leaves the indication absent.
+        if state:
+            emit('context', session_id=session, **state)
+    diagnose(stderr_records.flush())
     if final is None:
         raise RuntimeError('Claude exited without a successful result message.')
     return final
@@ -581,6 +671,8 @@ async def claude(cfg, bridge):
 
 async def codex(cfg, bridge):
     cfg = {**cfg, 'effort': cfg.get('effort') if cfg.get('effort') in EFFORTS else 'high'}
+    if cfg.get('compact_only') and not cfg.get('session_id'):
+        raise RuntimeError('압축할 기록된 Codex 세션이 없습니다.')
     delegator = Delegator(cfg, bridge)
     runner, _ = installed_runner(cfg.get('runner'))
     argv = runner.cli_prefix('codex', cli_path('codex')) + ['app-server', '--stdio']
@@ -591,6 +683,7 @@ async def codex(cfg, bridge):
     completed = asyncio.get_running_loop().create_future()
     finals, seen = [], {}
     handlers = set()
+    active_turn = {}
 
     def note_limits(snapshot):
         limit = codex_rate_limit(snapshot)
@@ -737,6 +830,10 @@ async def codex(cfg, bridge):
                         emit('tool_result', item=item)
                 elif method == 'thread/tokenUsage/updated':
                     emit('usage', usage=params.get('tokenUsage'))
+                    if state := codex_context(params.get('tokenUsage')):
+                        emit('context', thread_id=params.get('threadId'), **state)
+                elif method == 'turn/started':
+                    active_turn['id'] = (params.get('turn') or {}).get('id')
                 elif method == 'account/rateLimits/updated':
                     note_limits(params.get('rateLimits'))
                 elif method and method.startswith('hook/'):
@@ -757,8 +854,37 @@ async def codex(cfg, bridge):
                     future.set_exception(exc)
 
     async def read_stderr():
-        while line := await proc.stderr.readline():
-            emit('diagnostic', text=line.decode('utf-8', errors='replace'))
+        records = StderrRecords()
+        try:
+            while line := await proc.stderr.readline():
+                diagnose(records.feed(line.decode('utf-8', errors='replace')))
+        finally:
+            diagnose(records.flush())
+
+    async def compact(thread_id, reason):
+        # A compaction runs as its own turn; the next turn needs a fresh completion future.
+        nonlocal completed
+        emit('compaction', provider='codex', thread_id=thread_id, status='started', reason=reason)
+        compaction = completed
+        try:
+            await call('thread/compact/start', {'threadId': thread_id})
+            try:
+                turn = await asyncio.wait_for(asyncio.shield(compaction), COMPACT_TIMEOUT)
+            except TimeoutError:
+                if active_turn.get('id'):
+                    await call('turn/interrupt', {'threadId': thread_id, 'turnId': active_turn['id']})
+                # Starting the next turn before this one ends would let its completion end the next turn.
+                await asyncio.wait_for(asyncio.shield(compaction), 30)
+                raise CompactionFailed(f'압축이 {COMPACT_TIMEOUT}초 안에 끝나지 않아 중단했습니다.')
+            if turn.get('status') != 'completed':
+                raise CompactionFailed('압축이 완료되지 않았습니다: ' + str(turn.get('error') or turn.get('status')))
+        except Exception as exc:
+            emit('compaction', provider='codex', thread_id=thread_id, status='failed', reason=reason, error=str(exc) or type(exc).__name__)
+            raise
+        finally:
+            if compaction.done():
+                completed = asyncio.get_running_loop().create_future()
+        emit('compaction', provider='codex', thread_id=thread_id, status='completed', reason=reason)
 
     reader, errors = asyncio.create_task(read_stdout()), asyncio.create_task(read_stderr())
     environment_probe = None
@@ -808,6 +934,14 @@ async def codex(cfg, bridge):
             started = await call('thread/start', params)
         thread_id = started['thread']['id']
         emit('session', session_id=thread_id, model=started.get('model'), effort=started.get('reasoningEffort'), sandbox=started.get('sandbox'))
+        if cfg.get('compact_only'):
+            await compact(thread_id, 'manual')
+            return 'Codex 컨텍스트를 압축했습니다.'
+        if cfg.get('compact_first') and cfg.get('session_id'):
+            try:
+                await compact(thread_id, 'threshold')
+            except CompactionFailed as exc:  # Codex still compacts on its own inside the turn.
+                emit('diagnostic', text=f'자동 압축 없이 작업을 이어갑니다: {exc}')
         turn_params = {'threadId': thread_id, 'input': [{'type': 'text', 'text': rules(cfg) + '\n\n' + cfg['prompt']}], 'approvalPolicy': 'on-request', 'approvalsReviewer': 'auto_review' if cfg.get('approval_mode') == 'scoped' else 'user'}
         for key in ('model', 'effort'):
             if cfg.get(key):
