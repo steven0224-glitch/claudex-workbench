@@ -558,6 +558,7 @@ struct NativeComposerView: View {
                             NativeCompactField("단계 시작: \(state.draft.calls)회") { Stepper("단계 시작", value: $state.draft.calls, in: 0...100).fixedSize() }
                         }
                         Text("0은 무제한입니다. 질문 대기 시간과 내부 API 호출 횟수는 포함하지 않습니다.").font(.caption).foregroundStyle(.secondary)
+                        Text("담당자 검증은 최소 1회, 최종 검토는 2회, 계획·최종 검토는 4회입니다. 보완·재검토는 추가 횟수를 사용합니다. 자동은 요청에 따라 결정됩니다.").font(.caption).foregroundStyle(.secondary)
                         NativeQuotaView(state: state)
                     }
                 }

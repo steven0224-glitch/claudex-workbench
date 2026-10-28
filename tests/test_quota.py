@@ -91,8 +91,12 @@ class ManagerTests(unittest.TestCase):
             self.manager.create({**values, 'lead': 'claude'})
         # Explicitly disabling delegation leaves the typo route with its Claude lead only.
         self.manager.create({**values, 'lead': 'claude', 'execution': {'subagents': False}})
-        with self.assertRaises(workflows.QuotaWarning):  # Final review still needs Codex.
-            self.manager.create({**values, 'lead': 'claude', 'request': 'Fix a synthetic bug', 'execution': {'subagents': False}})
+        # An explicit lead-only choice does not consume the reviewer's exhausted quota.
+        self.manager.create({**values, 'lead': 'claude', 'request': 'Fix a synthetic bug', 'execution': {'subagents': False}})
+        for review in ('auto', 'final', 'full'):
+            with self.subTest(review=review), self.assertRaises(workflows.QuotaWarning):
+                self.manager.create({**values, 'lead': 'claude', 'review': review,
+                    'request': 'Fix a synthetic bug', 'execution': {'subagents': False}})
         restarted = Manager(self.root / 'data', opener=lambda _: None)
         self.assertEqual(restarted.quota_snapshot()['codex']['5h']['status'], 'rejected')
         restarted.store.db.close()

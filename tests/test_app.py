@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 from http.client import HTTPConnection
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -46,6 +47,45 @@ class WorkbenchTests(unittest.TestCase):
         self.assertEqual(route('research', '검토', 'codex')[1], 'codex')
         self.assertEqual(observed_level(['a.py', 'b.py'], 'none'), 'final')
         self.assertEqual(observed_level(['migrations/001.sql'], 'final'), 'full')
+
+    def test_explicit_review_selection_is_respected(self):
+        for kind in ('code', 'research', 'document'):
+            for requested in ('none', 'final', 'full'):
+                with self.subTest(kind=kind, review=requested):
+                    self.assertEqual(route(kind, 'Synthetic task', 'codex', requested)[2], requested)
+        # Actual risky changes still require review even with a lighter initial choice.
+        self.assertEqual(observed_level(['deploy/config.yaml'], 'none'), 'full')
+
+    def test_initial_budget_rejected_before_project_access(self):
+        for review, calls in [('final', 1), ('full', 3), ('auto', 1)]:
+            with self.subTest(review=review), patch('app.project_domain') as probe:
+                with self.assertRaisesRegex(ValueError, '최소.*단계'):
+                    self.create(review=review, limits={'calls': calls})
+                probe.assert_not_called()
+        self.assertEqual(len(self.manager.jobs), 0)
+        for review, calls in [('none', 1), ('final', 2), ('full', 4), ('full', 0)]:
+            with self.subTest(review=review, calls=calls):
+                self.assertEqual(self.create(review=review, limits={'calls': calls})['review'], review)
+
+    def test_git_timeout_returns_actionable_http_error_without_job(self):
+        server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.manager.port = server.server_address[1]
+        server.manager = self.manager
+        thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
+        conn = HTTPConnection('127.0.0.1', self.manager.port, timeout=3)
+        headers = {'Origin': self.manager.origin, 'Content-Type': 'application/json',
+                   'Authorization': 'Bearer ' + self.manager.token}
+        try:
+            with patch('app.subprocess.run', side_effect=subprocess.TimeoutExpired('git', 5)) as run:
+                conn.request('POST', '/api/jobs', json.dumps({'project': str(self.project),
+                    'request': 'Synthetic task', 'kind': 'document', 'review': 'none'}), headers)
+                with conn.getresponse() as response:
+                    self.assertEqual(response.status, 400)
+                    self.assertIn('폴더', json.load(response)['error'])
+                self.assertEqual(run.call_args.kwargs['timeout'], 5)
+                self.assertEqual(len(self.manager.jobs), 0)
+        finally:
+            conn.close(); server.shutdown(); server.server_close(); thread.join(timeout=3)
 
     def test_git_siblings_and_mixed_parent_overlap(self):
         subprocess.run(['git', 'init', str(self.project)], check=True, capture_output=True)

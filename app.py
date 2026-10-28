@@ -58,8 +58,13 @@ def orchestrator_skill(provider):
     return skill
 
 
-def git(root, *args, required=True):
-    result = subprocess.run(['git', '-C', str(root), *args], capture_output=True, timeout=30)
+def git(root, *args, required=True, timeout=30):
+    try:
+        result = subprocess.run(['git', '-C', str(root), *args], capture_output=True, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        # A timeout is not proof of a non-Git folder; preserve overlap protection.
+        raise ValueError(f'프로젝트 폴더의 Git 확인이 {timeout}초 안에 끝나지 않았습니다. '
+                         '폴더 접근 권한과 동기화 상태를 확인한 뒤 다시 시도하세요.') from exc
     if result.returncode and required:
         raise RuntimeError(result.stderr.decode('utf-8', errors='replace').strip())
     return result.stdout if result.returncode == 0 else None
@@ -71,7 +76,7 @@ def project_domain(path, app_root=ROOT):
         raise ValueError('존재하는 프로젝트 폴더의 절대 경로를 입력하세요.')
     if overlaps(target, app_root):
         raise ValueError('실행 중인 앱 또는 앱을 포함하는 폴더는 작업 대상으로 선택할 수 없습니다.')
-    top = git(target, 'rev-parse', '--show-toplevel', required=False)
+    top = git(target, 'rev-parse', '--show-toplevel', required=False, timeout=5)
     domain = canonical(top.decode('utf-8').strip()) if top else canonical(target)
     if overlaps(domain, app_root):
         raise ValueError('이 프로젝트의 Git 저장소에 실행 중인 앱이 포함되어 있습니다.')
@@ -90,8 +95,7 @@ def route(kind, request, provider='auto', requested='auto'):
         level = 'none'
     else:
         level = 'final'
-    order = {'auto': -1, 'none': 0, 'final': 1, 'full': 2}
-    if order[requested] > order[level]:
+    if requested != 'auto':
         level = requested
     return kind, lead, level
 
@@ -486,13 +490,18 @@ class Manager:
             raise ValueError('잘못된 작업 설정입니다.')
         if not isinstance(values.get('project'), str) or type(values.get('allow_edit', False)) is not bool:
             raise ValueError('프로젝트 경로와 원본 편집 설정을 확인하세요.')
+        kind, lead, review = route(kind, request, lead, review)
+        limits = workflows.limits(values.get('limits'))
+        minimum = {'none': 1, 'final': 2, 'full': 4}[review]
+        if limits['calls'] and limits['calls'] < minimum:
+            label = {'none': '담당자 검증', 'final': '최종 검토', 'full': '계획·최종 검토'}[review]
+            raise ValueError(f'{label}에는 최소 {minimum}단계가 필요합니다. 단계 시작 한도를 높이거나 검토 범위를 바꾸세요. 보완·재검토에는 추가 단계가 필요합니다.')
         project, domain = project_domain(values['project'])
         required = values.get('required_files', [])
         required_limit = 102 if lineage and lineage.get('followup_kind') == 'science' else 100
         if (not isinstance(required, list) or len(required) > required_limit or
                 any(not isinstance(p, str) or not p or len(p) > 4096 or '\x00' in p or not Path(p).is_absolute() for p in required)):
             raise ValueError('검토 필수 파일은 절대 경로로 최대 100개까지 입력하세요.')
-        kind, lead, review = route(kind, request, lead, review)
         execution = execution_settings(values.get('execution'))
         needed = [lead] + ([{'claude': 'codex', 'codex': 'claude'}[lead]] if review != 'none' or execution['subagents'] else [])
         warnings = workflows.quota_warnings(self.quota_snapshot(), needed)
@@ -507,7 +516,7 @@ class Manager:
             'plan_approved': False, 'work_done': False, 'resuming': False}
         job['execution'] = execution
         job['approval_mode'] = approval
-        job['limits'] = workflows.limits(values.get('limits'))
+        job['limits'] = limits
         if lineage:
             job.update(lineage)
         with self.cv:
@@ -659,7 +668,7 @@ class Manager:
         skill = orchestrator_skill(actor) if execution['tier'] == 'orchestrated' else ''
         cap = job.get('limits', {})
         if cap.get('calls') and job.get('stage_calls', 0) >= cap['calls']:
-            raise ReviewBlocked('설정한 단계 호출 한도에 도달했습니다. 한도를 조정하거나 후속 작업으로 이어가세요.')
+            raise ReviewBlocked(f'단계 시작 한도 {cap["calls"]}회를 사용해 다음 단계({phase})를 시작하지 않았습니다. 결과는 보존했습니다. 보완·재검토도 단계를 사용하므로 한도를 높인 뒤 이어서 실행하세요.')
         if cap.get('minutes') and job.get('active_seconds', 0) >= cap['minutes'] * 60:
             raise ReviewBlocked('설정한 실행 시간 한도에 도달했습니다.')
         if 'settings_trusted' not in job:
