@@ -3,6 +3,7 @@
 !/.gitignore
 !/AGENTS.md
 !/PLAN.md
+!/LICENSE
 !/README.md
 !/VERIFICATION.md
 !/app.py
